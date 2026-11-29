@@ -2,8 +2,11 @@
 
 pub mod ai_panel;
 pub mod cli;
+pub mod export;
+pub mod file_assoc;
 pub mod file_watch;
 pub mod gui;
 pub mod icons;
+pub mod recent_docs;
 pub mod style;
 pub mod ui_prefs;

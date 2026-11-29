@@ -7,7 +7,7 @@
 **Mind maps, charted.**
 
 [![CI](https://github.com/Marcu08/mappamente/actions/workflows/ci.yml/badge.svg)](https://github.com/Marcu08/mappamente/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.2.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue)](CHANGELOG.md)
 [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
@@ -27,9 +27,9 @@ name combines *mappa* (map) and *mente* (mind). It is built to stay small: a
 native window, no WebView, plain JSON files you can read and diff, and a CLI
 you can script. Editing, layout, themes and undo are local and instant.
 
-> **v0.2.0** adds reliable persistence, crash recovery, live GUI/MCP
-> synchronization and cross-process conflict protection on top of the 0.1.x
-> core engine, CLI, native editor, MCP server and AI assistant.
+> **v0.3.0** adds the Home launcher with persistent recent documents, a
+> responsive layout, richer exports, safer AI edits and hardened persistence on
+> top of the 0.2.x reliability foundation. The `.mappa` schema stays at version 1.
 
 ## Highlights
 
@@ -38,7 +38,7 @@ you can script. Editing, layout, themes and undo are local and instant.
 | **Edit in place** | Double-click a node (or press `F2`), then type. `Tab` adds a child, `Enter` adds a sibling, `Delete` removes a branch. |
 | **Drag to organise** | Drag a branch to move it, or drop it on another node to reparent it. Drag the background to pan. |
 | **Your data** | `.mappa` is readable JSON with a schema version. Writes are atomic and validated; autosave and recovery snapshots protect recent work. |
-| **Interop, not lock-in** | Import Markdown outlines; export Markdown and standalone SVG with four themes. |
+| **Interop, not lock-in** | Import Markdown outlines; export Markdown, standalone SVG, PDF and JPEG with four themes. |
 | **Agent-ready** | A stdio MCP server exposes reading and editing to Claude Desktop, Claude Code and other MCP clients; the GUI watches and reloads external edits. |
 | **AI assistant** | A built-in panel edits the live canvas through OpenAI, Anthropic, OpenCode and other providers; every turn is one undo step. |
 | **Calm chrome** | Floating icon toolbar, branch-coloured curved connectors, adaptive dot grid and a minimal status line. Short transitions can be disabled. |
@@ -64,7 +64,7 @@ the editing model:
 - the status line shows only file state, zoom and node count;
 - the theme follows the OS for new/welcome maps, while a manual choice, grid and
   motion settings persist in the user config directory, never next to maps;
-- SVG export reuses the same branch palette, text contrast and pill geometry.
+- SVG, PDF and JPEG exports reuse the same branch palette, text contrast and pill geometry. Use the toolbar export icon; PDF keeps vectors and selectable text and splits large maps into readable A3 pages, JPEG is rendered at 2× for crisp labels.
 
 See [docs/design.md](docs/design.md) for the rationale and token values.
 
@@ -94,6 +94,11 @@ The `Mappamente.lnk` shortcut carries the application icon, and the copied
 `Mappamente.exe` is self-contained apart from the map files you open. The
 `-Portable` step embeds `assets/mappamente.ico` into the copied executable.
 
+On Windows the GUI registers `.mappa` for the current user every time it starts,
+so double-clicking a saved map opens Mappamente without administrator rights.
+The association always follows the executable you launched; refresh it manually
+from the **⋯** menu → **Associa file .mappa…** if needed.
+
 Portable launch:
 
 ```powershell
@@ -114,6 +119,7 @@ from source; incremental builds are much faster.
 | Delete branch | `Delete` / `Backspace` |
 | Undo / redo | `Ctrl+Z` / `Ctrl+Shift+Z` (or `Ctrl+Y`) |
 | AI assistant panel | `Ctrl+Shift+A` |
+| Sources (Fonti) | `Ctrl+Shift+F` |
 | Save / save as | `Ctrl+S` / `Ctrl+Shift+S` |
 | Open / new | `Ctrl+O` / `Ctrl+N` |
 | Fit the map | `F` |
@@ -159,6 +165,16 @@ original file (`.{name}.mappamente-recovery`). If the app crashes or is killed,
 the next time you open that file you will be asked whether to restore the
 snapshot. Recovery is never applied silently: if the saved file is already
 newer, the recovery file is ignored.
+
+### Recent documents
+
+The Home screen lists the last 12 maps you opened or saved, newest first. The
+list lives in `recent.json` in the same user config directory as `ui.conf`, so
+it survives restarts and is never written next to your maps. Reopening a map
+moves it to the top without creating duplicates; removing an entry only forgets
+the shortcut and never deletes the `.mappa` file. Moved or deleted files stay
+in the list as **non disponibile** until you remove them. Save As makes the new
+file current and updates the list only after a successful save.
 
 ### GUI and MCP synchronization
 
@@ -261,7 +277,7 @@ The equivalent project `.mcp.json` entry is:
 | `update_node` | Change text, note, color and/or collapsed state. |
 | `move_node` | Reparent a branch, rejecting cycles and root moves. |
 | `delete_node` | Delete a node and its whole subtree; the root is protected. |
-| `set_layout` | Set `radial`, `logical` or `tree` (bilateral). |
+| `set_layout` | Set `radial`, `logical`, `tree` (bilateral) or `down` (top-down). |
 | `export` | Write `svg`, `markdown` or native `mappa` output next to the map. |
 
 Read tools return `modified_at`; pass it back as `expected_modified_at` on any
@@ -332,6 +348,13 @@ preset returns HTTP 402 "insufficient balance" because the Console wallet is
 empty. Go requests also carry a stable `x-opencode-session` header, which the
 gateway requires.
 
+Paste the key (or leave it stored in the keyring) and press **Carica modelli**
+next to the model field: the panel asks that provider for the models the key can
+use and offers them in a dropdown. The field still accepts a custom id typed by
+hand. Model discovery only reads the provider's model-list endpoint; map
+contents are never sent. The local OpenCode server has no standard model list,
+so there you keep typing `provider/model`.
+
 For a local OpenCode server:
 
 ```powershell
@@ -344,13 +367,27 @@ model in `provider/model` form, and store `OPENCODE_PASSWORD` (or
 The adapter calls OpenCode's one-shot `/api/experimental/generate/text` endpoint,
 so it uses the server's configured providers and models.
 
+### Sources
+
+The toolbar document icon (or **Ctrl+Shift+F**) opens the **Fonti** window, where
+you can attach PDFs, images, documents or web links to the current map. Each
+source has a title (optional for URLs; the file name is used for local files)
+and a location. Sources are references: the files are not copied into the map,
+not uploaded, and their contents are not sent to the AI provider. Use **Apri**
+to launch the URL or open the local file with the system default app, and
+**Rimuovi** to detach it.
+
 ### Privacy and limits
 
-- **On demand:** the panel only contacts the provider you select when you send
-  a message. There is no telemetry or background network traffic.
+- **On demand:** the panel contacts the provider you select only when you send a
+  message or press **Carica modelli**. There is no telemetry or background
+  network traffic.
 - **Map contents leave the app:** the current map outline is sent to that
   provider. Remote endpoints must use HTTPS; plain `http` is accepted only for
   localhost/loopback addresses.
+- **Source metadata in AI requests:** when the AI assistant is used, the titles
+  and locations of attached sources are included in the prompt for context.
+  Source file contents are never read or uploaded.
 - **No secrets in files:** keys live in the OS keyring or environment, never in
   `.mappa` files or logs.
 - **Context limit:** maps whose outline exceeds 120,000 characters are refused
@@ -366,7 +403,7 @@ so it uses the server's configured providers and models.
   grid and branch-aware node/connector colors.
 - **Documents:** tree model, short stable IDs, notes, colors, collapsed
   branches, manual positions, validation, forward-compatible JSON.
-- **Layouts:** bilateral tree, radial and logical; wrapped labels with Unicode
+- **Layouts:** bilateral tree, radial, logical and top-down; wrapped labels with Unicode
   widths; deterministic output; no overlaps.
 - **CLI:** `new`, `convert`, `render`, `gui`.
 - **MCP:** stdio server with sandboxed map access, ten tools, optimistic
@@ -374,10 +411,10 @@ so it uses the server's configured providers and models.
 - **AI:** side panel with OpenAI, Anthropic, OpenCode Console/Go/local, OpenRouter,
   Groq, DeepSeek, Mistral, Gemini, xAI, Ollama, LM Studio and custom endpoints;
   OS keyring storage; live JSON actions in one undo step.
-- **Formats:** native `.mappa`/`.json`, Markdown outlines, SVG with the shared
+- **Formats:** native `.mappa`/`.json`, Markdown outlines, SVG, PDF and JPEG with the shared
   branch palette.
-- **Engineering:** 176 tests, CI for Linux/Windows/macOS, `clippy -D warnings`,
-  rustdoc clean, dual license.
+- **Engineering:** CI for Linux/Windows/macOS, `clippy -D warnings`, rustdoc
+  clean, dual license.
 
 Not implemented yet: node notes/colors UI, collapse toggle in the canvas,
 OPML/FreeMind, PNG/PDF and provider-native tool calling. See the
@@ -420,7 +457,7 @@ without any structural benefit. XML remains an **interop** format at the edges
 crates/
   mappamente-core/     no GUI dependencies
     model.rs           document tree, IDs, validation, operations
-    layout.rs          tree / radial / logical layout, text wrapping
+    layout.rs          tree / radial / logical / down layouts, text wrapping
     history.rs         snapshot undo/redo, transactions, coalescing
     io/                native JSON + Markdown, atomic writes, locking, recovery
     export/svg.rs      deterministic SVG renderer
@@ -428,9 +465,13 @@ crates/
   mappamente/          lib + two binaries
     cli.rs             new | convert | render | gui
     gui.rs             editing canvas (eframe)
+    export.rs          SVG, PDF and JPEG export pipeline
+    file_assoc.rs      per-user .mappa association on Windows
+    file_watch.rs      watches the open file for external changes
     style.rs           semantic visual tokens and egui theme
     icons.rs           painted vector toolbar icons
     ui_prefs.rs        theme, grid and motion preferences in the config dir
+    recent_docs.rs     recently opened maps in the config dir
     ai_panel.rs        AI side panel, worker thread and chat
     bin/mappamente     console CLI
     bin/mappamente-desktop  GUI-subsystem launcher for double-click

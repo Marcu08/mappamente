@@ -209,22 +209,26 @@ fn temporary_path(parent: &Path, name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{LayoutKind, Link, MindMap, Node};
+    use crate::model::{LayoutKind, Link, MindMap, Node, Source};
 
     fn sample() -> MindMap {
         let mut map = MindMap::new("My map", "Root");
         let child = map.add_child(&map.root.id.clone(), "Child").unwrap();
         map.set_note(&child, "A note").unwrap();
         map.set_color(&child, Some("#ff8800")).unwrap();
+        map.set_layout(LayoutKind::Logical);
         map.set_pos(&child, Some([12.5, -4.0])).unwrap();
         let grandchild = map.add_child(&child, "Grandchild").unwrap();
         map.set_collapsed(&child, true).unwrap();
-        map.set_layout(LayoutKind::Logical);
         map.theme = "ocean".to_owned();
         map.links.push(Link {
             from: child,
             to: grandchild,
             label: Some("related".to_owned()),
+        });
+        map.sources.push(Source {
+            title: "Reference".to_owned(),
+            location: "https://example.com/reference.pdf".to_owned(),
         });
         map
     }

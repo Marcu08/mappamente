@@ -93,6 +93,15 @@ pub struct ChatResponse {
     pub usage: TokenUsage,
 }
 
+/// One model advertised by a provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelInfo {
+    /// Model id sent in chat requests.
+    pub id: String,
+    /// Human-readable name, when the provider reports one.
+    pub name: Option<String>,
+}
+
 /// Reusable blocking HTTP client.
 pub struct ProviderClient {
     client: Client,
@@ -139,6 +148,44 @@ impl ProviderClient {
             Protocol::Anthropic => parse_anthropic(&body),
             Protocol::OpenCodeServer => parse_opencode(&body),
         }
+    }
+
+    /// Fetches the models the configured key can use.
+    ///
+    /// Only the credentials and base URL are sent; map contents never leave the
+    /// app during model discovery.
+    pub fn models(&self, settings: &ProviderSettings) -> Result<Vec<ModelInfo>> {
+        let endpoint = models_endpoint(settings)?;
+        let mut builder = self.client.get(endpoint);
+        match settings.protocol {
+            Protocol::OpenAiCompatible => {
+                if let Some(key) = api_key(settings) {
+                    builder = builder.bearer_auth(key);
+                }
+            }
+            Protocol::Anthropic => {
+                builder = builder.header("anthropic-version", "2023-06-01");
+                if let Some(key) = api_key(settings) {
+                    builder = builder.header("x-api-key", key);
+                }
+            }
+            Protocol::OpenCodeServer => {
+                if let Some(key) = api_key(settings) {
+                    builder = builder.basic_auth("opencode", Some(key));
+                }
+            }
+        }
+        let response = builder.send().map_err(network_error)?;
+        let status = response.status();
+        let body = response.text().map_err(network_error)?;
+        if !status.is_success() {
+            return Err(AiError::Http {
+                provider: settings.name.clone(),
+                status: status.as_u16(),
+                message: provider_message(&body),
+            });
+        }
+        parse_models(&body)
     }
 
     fn send_openai(&self, endpoint: Url, request: &ChatRequest) -> Result<Response> {
@@ -207,28 +254,7 @@ pub fn endpoint(settings: &ProviderSettings) -> Result<Url> {
         ));
     }
 
-    let base = Url::parse(settings.base_url.trim())
-        .map_err(|error| AiError::InvalidSettings(format!("invalid base URL: {error}")))?;
-    if !matches!(base.scheme(), "http" | "https") {
-        return Err(AiError::InvalidSettings(
-            "the base URL must use http or https".to_owned(),
-        ));
-    }
-    if base.scheme() == "http" && !is_loopback(&base) {
-        return Err(AiError::InvalidSettings(
-            "plain http is only allowed for localhost; use https for remote providers".to_owned(),
-        ));
-    }
-    if !base.username().is_empty() || base.password().is_some() {
-        return Err(AiError::InvalidSettings(
-            "do not put credentials in the base URL; use the API key field".to_owned(),
-        ));
-    }
-    if base.query().is_some() || base.fragment().is_some() {
-        return Err(AiError::InvalidSettings(
-            "the base URL cannot contain a query or fragment".to_owned(),
-        ));
-    }
+    let base = parse_base(settings)?;
 
     let mut base = base.as_str().trim_end_matches('/').to_owned();
     let path = match settings.protocol {
@@ -261,6 +287,79 @@ pub fn endpoint(settings: &ProviderSettings) -> Result<Url> {
     };
     base.push_str(path);
     parse_endpoint(&base)
+}
+
+/// Builds the URL used to list the models available to the configured key.
+pub fn models_endpoint(settings: &ProviderSettings) -> Result<Url> {
+    if settings.needs_key && api_key(settings).is_none() {
+        return Err(AiError::MissingApiKey {
+            provider: settings.name.clone(),
+            env: settings.key_env.clone(),
+        });
+    }
+    let base = parse_base(settings)?;
+    let mut base = base.as_str().trim_end_matches('/').to_owned();
+    match settings.protocol {
+        Protocol::OpenAiCompatible => {
+            if let Some(root) = base.strip_suffix("/chat/completions") {
+                base = root.to_owned();
+            }
+            if !base.ends_with("/models") {
+                base.push_str("/models");
+            }
+        }
+        Protocol::Anthropic => {
+            if let Some(root) = base.strip_suffix("/messages") {
+                base = root.to_owned();
+            }
+            if !base.ends_with("/models") {
+                if base.ends_with("/v1") {
+                    base.push_str("/models");
+                } else {
+                    base.push_str("/v1/models");
+                }
+            }
+            base.push_str("?limit=1000");
+        }
+        Protocol::OpenCodeServer => {
+            return Err(AiError::InvalidSettings(
+                "the local OpenCode server has no standard model list; enter a model as provider/model"
+                    .to_owned(),
+            ));
+        }
+    }
+    parse_endpoint(&base)
+}
+
+fn parse_base(settings: &ProviderSettings) -> Result<Url> {
+    if settings.base_url.trim().is_empty() {
+        return Err(AiError::InvalidSettings(
+            "the base URL is empty; enter the provider endpoint".to_owned(),
+        ));
+    }
+    let base = Url::parse(settings.base_url.trim())
+        .map_err(|error| AiError::InvalidSettings(format!("invalid base URL: {error}")))?;
+    if !matches!(base.scheme(), "http" | "https") {
+        return Err(AiError::InvalidSettings(
+            "the base URL must use http or https".to_owned(),
+        ));
+    }
+    if base.scheme() == "http" && !is_loopback(&base) {
+        return Err(AiError::InvalidSettings(
+            "plain http is only allowed for localhost; use https for remote providers".to_owned(),
+        ));
+    }
+    if !base.username().is_empty() || base.password().is_some() {
+        return Err(AiError::InvalidSettings(
+            "do not put credentials in the base URL; use the API key field".to_owned(),
+        ));
+    }
+    if base.query().is_some() || base.fragment().is_some() {
+        return Err(AiError::InvalidSettings(
+            "the base URL cannot contain a query or fragment".to_owned(),
+        ));
+    }
+    Ok(base)
 }
 
 fn parse_endpoint(value: &str) -> Result<Url> {
@@ -407,6 +506,58 @@ fn parse_opencode(body: &str) -> Result<ChatResponse> {
         text,
         usage: TokenUsage::default(),
     })
+}
+
+fn parse_models(body: &str) -> Result<Vec<ModelInfo>> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|error| AiError::InvalidResponse(format!("model list JSON error: {error}")))?;
+    if let Some(message) = provider_error_value(&value) {
+        return Err(AiError::InvalidResponse(message));
+    }
+    let entries = value
+        .pointer("/data")
+        .and_then(Value::as_array)
+        .or_else(|| value.pointer("/models").and_then(Value::as_array))
+        .or_else(|| value.as_array())
+        .ok_or_else(|| {
+            AiError::InvalidResponse("the model list response has no data array".to_owned())
+        })?;
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries {
+        if let Some(kind) = entry.get("type").and_then(Value::as_str)
+            && !matches!(kind, "chat" | "model" | "text")
+        {
+            continue;
+        }
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("model").and_then(Value::as_str))
+            .or_else(|| entry.get("name").and_then(Value::as_str))
+            .or_else(|| entry.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let Some(id) = id else {
+            continue;
+        };
+        if !seen.insert(id.to_ascii_lowercase()) {
+            continue;
+        }
+        let name = entry
+            .get("display_name")
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("name").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != id)
+            .map(str::to_owned);
+        models.push(ModelInfo {
+            id: id.to_owned(),
+            name,
+        });
+    }
+    models.sort_by_key(|a| a.id.to_ascii_lowercase());
+    Ok(models)
 }
 
 fn parse_openai(body: &str) -> Result<ChatResponse> {
@@ -580,6 +731,63 @@ mod tests {
             endpoint(&local).unwrap().as_str(),
             "http://localhost:4096/api/experimental/generate/text"
         );
+    }
+
+    #[test]
+    fn builds_model_list_endpoints() {
+        let mut openai = settings(preset_by_id("openai").unwrap());
+        assert_eq!(
+            models_endpoint(&openai).unwrap().as_str(),
+            "https://api.openai.com/v1/models"
+        );
+        openai.base_url = "https://example.com/v1/chat/completions".to_owned();
+        assert_eq!(
+            models_endpoint(&openai).unwrap().as_str(),
+            "https://example.com/v1/models"
+        );
+
+        let anthropic = settings(preset_by_id("anthropic").unwrap());
+        assert_eq!(
+            models_endpoint(&anthropic).unwrap().as_str(),
+            "https://api.anthropic.com/v1/models?limit=1000"
+        );
+
+        let go = settings(preset_by_id("opencode-go").unwrap());
+        assert_eq!(
+            models_endpoint(&go).unwrap().as_str(),
+            "https://opencode.ai/inference/go/openai/v1/models"
+        );
+
+        let mut local = ProviderSettings::from_preset(preset_by_id("opencode-local").unwrap());
+        local.api_key = None;
+        assert!(models_endpoint(&local).is_err());
+
+        let mut no_key = ProviderSettings::from_preset(preset_by_id("openai").unwrap());
+        no_key.api_key = None;
+        assert!(matches!(
+            models_endpoint(&no_key),
+            Err(AiError::MissingApiKey { .. })
+        ));
+    }
+
+    #[test]
+    fn parses_model_lists_and_skips_non_chat_models() {
+        let body = r#"{"data":[
+            {"id":"glm-5.3-flash","name":"GLM-5.3-Flash","type":"chat"},
+            {"id":"text-embedding-3-small","type":"embedding"},
+            {"id":"b","display_name":"Bee","type":"model"},
+            {"id":"a"},
+            "c",
+            {"id":"GLM-5.3-Flash"}
+        ]}"#;
+        let models = parse_models(body).unwrap();
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c", "glm-5.3-flash"]);
+        assert_eq!(models[3].name.as_deref(), Some("GLM-5.3-Flash"));
+        assert_eq!(models[1].name.as_deref(), Some("Bee"));
+
+        assert!(parse_models(r#"{"data":[]}"#).unwrap().is_empty());
+        assert!(parse_models(r#"{"error":{"message":"bad key"}}"#).is_err());
     }
 
     #[test]

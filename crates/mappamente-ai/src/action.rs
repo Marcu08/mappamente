@@ -11,6 +11,7 @@ use mappamente_core::io::markdown;
 use mappamente_core::model::LayoutKind;
 use mappamente_core::theme::Palette;
 use mappamente_core::{Error, MindMap, Result};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{AiError, Result as AiResult};
@@ -20,6 +21,15 @@ pub const MAX_TEXT_CHARS: usize = 10_000;
 
 /// Maximum Markdown outline length accepted by an action.
 pub const MAX_MARKDOWN_CHARS: usize = 100_000;
+
+/// Defensive budget for one assistant turn. Without it a malformed or hostile
+/// response could create thousands of nodes or delete most of the map in a
+/// single undo step, freezing the UI or destroying data.
+pub const MAX_ACTIONS_PER_PLAN: usize = 100;
+pub const MAX_NODES_PER_PLAN: usize = 2_000;
+pub const MAX_DELETIONS_PER_PLAN: usize = 8;
+/// A single `delete_node` must not remove a large subtree in one step.
+pub const MAX_SUBTREE_DELETE_NODES: usize = 64;
 
 /// A single map edit requested by the model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -181,9 +191,9 @@ pub fn parse_plan(raw: &str) -> AiResult<Plan> {
 
     let mut last_error = None;
     for candidate in candidates {
-        match serde_json::from_str::<Plan>(candidate) {
+        match first_json::<Plan>(candidate) {
             Ok(plan) => return Ok(plan),
-            Err(plan_error) => match serde_json::from_str::<Vec<MapAction>>(candidate) {
+            Err(plan_error) => match first_json::<Vec<MapAction>>(candidate) {
                 Ok(actions) => {
                     return Ok(Plan {
                         reply: String::new(),
@@ -209,6 +219,36 @@ pub fn parse_plan(raw: &str) -> AiResult<Plan> {
 /// The caller should run this inside [`mappamente_core::MindMap::edit`] or
 /// [`mappamente_core::Editor::apply`] so a failure rolls the whole plan back.
 pub fn apply_actions(map: &mut MindMap, actions: &[MapAction]) -> Result<ApplySummary> {
+    if actions.len() > MAX_ACTIONS_PER_PLAN {
+        return Err(Error::Parse(format!(
+            "plan has {} actions; maximum {MAX_ACTIONS_PER_PLAN}",
+            actions.len()
+        )));
+    }
+    let planned = planned_nodes(actions);
+    if planned > MAX_NODES_PER_PLAN {
+        return Err(Error::Parse(format!(
+            "plan would create {planned} nodes; maximum {MAX_NODES_PER_PLAN}"
+        )));
+    }
+    let deletions = actions
+        .iter()
+        .filter(|action| matches!(action, MapAction::DeleteNode { .. }))
+        .count();
+    if deletions > MAX_DELETIONS_PER_PLAN {
+        return Err(Error::Parse(format!(
+            "plan deletes {deletions} nodes; maximum {MAX_DELETIONS_PER_PLAN}. Remove nodes in smaller turns."
+        )));
+    }
+    // Budgets must consider the whole plan: eight actions could otherwise
+    // remove eight large subtrees and destroy most of the map in one turn.
+    let removable = planned_deletions(map, actions);
+    let budget = (map.node_count() / 10).clamp(1, MAX_SUBTREE_DELETE_NODES);
+    if removable > budget {
+        return Err(Error::Parse(format!(
+            "plan would delete {removable} nodes; at most {budget} can be removed in one turn"
+        )));
+    }
     let mut summary = ApplySummary::default();
     let mut temps = HashMap::new();
     for (index, action) in actions.iter().enumerate() {
@@ -216,6 +256,59 @@ pub fn apply_actions(map: &mut MindMap, actions: &[MapAction]) -> Result<ApplySu
             .map_err(|error| Error::Parse(format!("AI action {}: {error}", index + 1)))?;
     }
     Ok(summary)
+}
+
+/// Conservative estimate of the nodes a plan would create, used for the budget
+/// check before any mutation happens.
+/// Mirrors `mappamente_core::io::markdown::bullet_label` so the budget cannot
+/// be bypassed by using tabs or a bare `-` instead of `- `.
+fn is_markdown_bullet(line: &str) -> bool {
+    let mut chars = line.chars();
+    if !matches!(chars.next(), Some('-' | '*' | '+')) {
+        return false;
+    }
+    matches!(chars.next(), None | Some(' ' | '\t'))
+}
+
+/// Number of existing nodes a plan would delete. Temp ids created earlier in
+/// the same plan are ignored: they are new content, not the user's data.
+fn planned_deletions(map: &MindMap, actions: &[MapAction]) -> usize {
+    let mut temps = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for action in actions {
+        match action {
+            MapAction::AddNode { temp_id, .. } | MapAction::AddTree { temp_id, .. } => {
+                if let Some(id) = temp_id {
+                    temps.insert(id.trim().to_owned());
+                }
+            }
+            MapAction::DeleteNode { node_id } if !temps.contains(node_id.trim()) => {
+                total += map
+                    .find(node_id)
+                    .map_or(0, mappamente_core::model::Node::node_count);
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+fn planned_nodes(actions: &[MapAction]) -> usize {
+    fn tree_nodes(node: &ActionNode) -> usize {
+        1 + node.children.iter().map(tree_nodes).sum::<usize>()
+    }
+    actions
+        .iter()
+        .map(|action| match action {
+            MapAction::AddNode { .. } => 1,
+            MapAction::AddTree { node, .. } => tree_nodes(node),
+            MapAction::AddSubtreeFromMarkdown { markdown, .. } => markdown
+                .lines()
+                .filter(|line| is_markdown_bullet(line.trim_start()))
+                .count(),
+            _ => 0,
+        })
+        .sum()
 }
 
 fn apply_one(
@@ -310,6 +403,14 @@ fn apply_one(
         }
         MapAction::DeleteNode { node_id } => {
             let id = resolve(temps, node_id);
+            let size = map
+                .find(&id)
+                .map_or(0, mappamente_core::model::Node::node_count);
+            if size > MAX_SUBTREE_DELETE_NODES {
+                return Err(Error::Parse(format!(
+                    "delete_node would remove {size} nodes; maximum {MAX_SUBTREE_DELETE_NODES}. Split the edit into smaller steps."
+                )));
+            }
             let removed = map.remove(&id)?;
             summary.node_ids.push(removed.id);
         }
@@ -421,8 +522,11 @@ fn parse_layout(value: &str) -> Result<LayoutKind> {
         "tree" | "bilateral" => Ok(LayoutKind::Tree),
         "radial" => Ok(LayoutKind::Radial),
         "logical" => Ok(LayoutKind::Logical),
+        "down" | "vertical" | "top-down" | "topdown" | "downtree" | "down_tree" => {
+            Ok(LayoutKind::Down)
+        }
         other => Err(Error::Parse(format!(
-            "unknown layout {other:?}; expected radial, logical or tree"
+            "unknown layout {other:?}; expected radial, logical, tree or down"
         ))),
     }
 }
@@ -445,9 +549,22 @@ fn strip_code_fence(raw: &str) -> &str {
     rest.strip_suffix("```").unwrap_or(rest).trim()
 }
 
+/// Parses the first JSON value and ignores anything after it, so trailing
+/// prose, a duplicated closing brace or a second object from the model do not
+/// invalidate an otherwise valid plan.
+fn first_json<T: DeserializeOwned>(text: &str) -> std::result::Result<T, serde_json::Error> {
+    match serde_json::Deserializer::from_str(text)
+        .into_iter::<T>()
+        .next()
+    {
+        Some(result) => result,
+        None => serde_json::from_str::<T>(text),
+    }
+}
+
 fn json_slice(text: &str) -> Option<(usize, usize)> {
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
+    let start = text.find(['{', '['])?;
+    let end = text.rfind(['}', ']'])?;
     (end > start).then_some((start, end + 1))
 }
 
@@ -472,6 +589,105 @@ mod tests {
     }
 
     #[test]
+    fn plan_budgets_are_enforced_before_mutation() {
+        let mut map = MindMap::new("Budget", "Root");
+        let root = root_id(&map);
+
+        let many: Vec<MapAction> = (0..MAX_ACTIONS_PER_PLAN + 1)
+            .map(|_| MapAction::SetTitle {
+                title: "x".to_owned(),
+            })
+            .collect();
+        assert!(apply_actions(&mut map, &many).is_err());
+
+        let huge_tree = MapAction::AddTree {
+            parent_id: root.clone(),
+            node: ActionNode {
+                text: "big".to_owned(),
+                note: None,
+                color: None,
+                collapsed: None,
+                children: (0..MAX_NODES_PER_PLAN)
+                    .map(|_| ActionNode {
+                        text: "child".to_owned(),
+                        note: None,
+                        color: None,
+                        collapsed: None,
+                        children: Vec::new(),
+                    })
+                    .collect(),
+            },
+            index: None,
+            temp_id: None,
+        };
+        assert!(apply_actions(&mut map, &[huge_tree]).is_err());
+
+        let many_deletes: Vec<MapAction> = (0..MAX_DELETIONS_PER_PLAN + 1)
+            .map(|_| MapAction::DeleteNode {
+                node_id: root.clone(),
+            })
+            .collect();
+        assert!(apply_actions(&mut map, &many_deletes).is_err());
+        assert_eq!(map.node_count(), 1);
+    }
+
+    #[test]
+    fn total_deletion_budget_protects_large_maps() {
+        let mut map = MindMap::new("Large", "Root");
+        let root = root_id(&map);
+        let mut ids = Vec::new();
+        for index in 0..100 {
+            ids.push(map.add_child(&root, format!("node {index}")).unwrap());
+        }
+        let before = map.clone();
+        let budget = map.node_count() / 10;
+        let plan: Vec<MapAction> = ids
+            .into_iter()
+            .take(budget + 1)
+            .map(|node_id| MapAction::DeleteNode { node_id })
+            .collect();
+        assert!(apply_actions(&mut map, &plan).is_err());
+        assert_eq!(map, before);
+
+        // A small deletion within the budget still works.
+        let small = [MapAction::DeleteNode {
+            node_id: before.root.children[0].id.clone(),
+        }];
+        assert!(apply_actions(&mut map, &small).is_ok());
+        assert_eq!(map.node_count(), before.node_count() - 1);
+    }
+
+    #[test]
+    fn delete_subtree_and_markdown_budget_cannot_be_bypassed() {
+        let mut map = MindMap::new("Delete", "Root");
+        let root = root_id(&map);
+        let parent = map.add_child(&root, "Branch").unwrap();
+        for index in 0..MAX_SUBTREE_DELETE_NODES + 1 {
+            map.add_child(&parent, format!("child {index}")).unwrap();
+        }
+        let before = map.clone();
+        let plan = [MapAction::DeleteNode {
+            node_id: parent.clone(),
+        }];
+        assert!(apply_actions(&mut map, &plan).is_err());
+        assert_eq!(map, before);
+
+        // Tabs and bare bullets are valid Markdown bullets for the core parser;
+        // the budget estimate must count them too.
+        let mut tab_lines = String::from("- Root\n");
+        for _ in 0..MAX_NODES_PER_PLAN + 1 {
+            tab_lines.push_str("-\tchild\n");
+        }
+        let plan = [MapAction::AddSubtreeFromMarkdown {
+            parent_id: root,
+            markdown: tab_lines,
+            index: None,
+        }];
+        assert!(apply_actions(&mut map, &plan).is_err());
+        assert_eq!(map, before);
+    }
+
+    #[test]
     fn parses_plain_fenced_and_wrapped_json() {
         let raw = r#"{"reply":"ok","actions":[]}"#;
         assert_eq!(parse_plan(raw).unwrap().reply, "ok");
@@ -484,6 +700,33 @@ mod tests {
 
         let wrapped = format!("Here is the plan:\n{raw}\nDone.");
         assert_eq!(parse_plan(&wrapped).unwrap().reply, "ok");
+    }
+
+    #[test]
+    fn ignores_trailing_text_and_extra_braces() {
+        let raw = r#"{"reply":"ok","actions":[]}"#;
+        assert_eq!(
+            parse_plan(&format!("{raw}\n\nFatto, fammi sapere!"))
+                .unwrap()
+                .reply,
+            "ok"
+        );
+        assert_eq!(parse_plan(&format!("{raw}}}")).unwrap().reply, "ok");
+        assert_eq!(
+            parse_plan(&format!("{raw}\n{{\"reply\":\"second\"}}"))
+                .unwrap()
+                .reply,
+            "ok"
+        );
+
+        let array = r#"[{"op":"set_title","title":"New"}]"#;
+        assert_eq!(
+            parse_plan(&format!("{array}\nDone."))
+                .unwrap()
+                .actions
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -576,6 +819,17 @@ mod tests {
         assert_eq!(map.layout, LayoutKind::Tree);
         assert_eq!(map.title, "Renamed");
         assert_eq!(map.theme, "ocean");
+    }
+
+    #[test]
+    fn accepts_the_down_layout() {
+        let mut map = MindMap::new("Test", "Root");
+        let plan = parse_plan(r#"{"reply":"ok","actions":[{"op":"set_layout","layout":"down"}]}"#)
+            .unwrap();
+        map.edit(|draft| apply_actions(draft, &plan.actions))
+            .unwrap();
+        assert_eq!(map.layout, LayoutKind::Down);
+        assert!(parse_layout("top-down").is_ok());
     }
 
     #[test]

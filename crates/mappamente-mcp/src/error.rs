@@ -73,7 +73,7 @@ pub enum StoreError {
     EmptyUpdate,
 
     /// A layout name is not one of the supported algorithms.
-    #[error("unsupported layout {0:?}: expected radial, logical or tree")]
+    #[error("unsupported layout {0:?}: expected radial, logical, tree or down")]
     InvalidLayout(String),
 
     /// An export format name is not supported.

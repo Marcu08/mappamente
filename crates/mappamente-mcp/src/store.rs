@@ -236,6 +236,19 @@ impl MapStore {
     /// Loads one map and returns its resolved name and path.
     pub fn load(&self, name: &str) -> Result<(String, PathBuf, MindMap), StoreError> {
         let (normalized, path) = self.resolve_with_name(name)?;
+        // Hold the advisory lock across the final link check and the read, so
+        // a regular file cannot be swapped for a symlink in between.
+        let _lock = FileLock::shared(&path)?;
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(StoreError::InvalidName(normalized));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(StoreError::MapNotFound(normalized));
+            }
+            Err(error) => return Err(StoreError::Io(error)),
+        }
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -462,13 +475,20 @@ impl MapStore {
             normalize_simple_name(name, MAP_EXTENSIONS, Some("mappa"), MAP_EXTENSIONS_LABEL)?;
         let candidate = self.root.join(&normalized);
         match fs::symlink_metadata(&candidate) {
-            Ok(_) => {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                // Only symlinks need resolving. The root is already canonical
+                // and `normalized` is a plain file name, so a regular file's
+                // path is canonical already. Canonicalizing a regular file
+                // opens it, and a concurrent atomic rename can replace it
+                // while that handle is open: on Windows the subsequent final
+                // path lookup then fails with ERROR_FILE_NOT_FOUND.
                 let canonical = fs::canonicalize(&candidate)?;
                 if !canonical.starts_with(&self.root) {
                     return Err(StoreError::InvalidName(normalized));
                 }
                 Ok((normalized, canonical))
             }
+            Ok(_) => Ok((normalized, candidate)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok((normalized, candidate)),
             Err(error) => Err(StoreError::Io(error)),
         }
@@ -487,6 +507,18 @@ impl MapStore {
     {
         let (normalized, path) = self.resolve_with_name(name)?;
         let _lock = FileLock::exclusive(&path)?;
+        if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+            return Err(StoreError::InvalidName(normalized));
+        }
+        // json::load enforces this limit, but mutate reads directly. Keep the
+        // same guard so a hostile oversized file cannot be parsed here.
+        let size = fs::metadata(&path)?.len();
+        if size > io::MAX_MAP_FILE_BYTES {
+            return Err(StoreError::Core(CoreError::FileTooLarge {
+                size,
+                limit: io::MAX_MAP_FILE_BYTES,
+            }));
+        }
         let text = fs::read_to_string(&path)?;
         let mut map = json::from_str(&text)?;
         check_modified_at(&map, expected_modified_at)?;
@@ -507,6 +539,9 @@ pub fn parse_layout(value: &str) -> Result<LayoutKind, StoreError> {
         "tree" | "bilateral" => Ok(LayoutKind::Tree),
         "radial" => Ok(LayoutKind::Radial),
         "logical" => Ok(LayoutKind::Logical),
+        "down" | "vertical" | "top-down" | "topdown" | "downtree" | "down_tree" => {
+            Ok(LayoutKind::Down)
+        }
         other => Err(StoreError::InvalidLayout(other.to_owned())),
     }
 }
@@ -723,6 +758,19 @@ mod tests {
         assert!(matches!(
             store.load("linked"),
             Err(StoreError::InvalidName(_))
+        ));
+    }
+
+    #[test]
+    fn mutations_reject_oversized_files_before_parsing() {
+        let (directory, store) = store("oversized-mutate");
+        let path = directory.path().join("big.mappa");
+        fs::write(&path, vec![b' '; io::MAX_MAP_FILE_BYTES as usize + 1]).unwrap();
+
+        let result = store.add_node("big", "n_root", "child", None, None);
+        assert!(matches!(
+            result,
+            Err(StoreError::Core(CoreError::FileTooLarge { .. }))
         ));
     }
 
@@ -1012,6 +1060,8 @@ mod tests {
         assert_eq!(parse_layout("BILATERAL").unwrap(), LayoutKind::Tree);
         assert_eq!(parse_layout("Radial").unwrap(), LayoutKind::Radial);
         assert_eq!(parse_layout("logical").unwrap(), LayoutKind::Logical);
+        assert_eq!(parse_layout("down").unwrap(), LayoutKind::Down);
+        assert_eq!(parse_layout("Top-Down").unwrap(), LayoutKind::Down);
         assert!(matches!(
             parse_layout("circular"),
             Err(StoreError::InvalidLayout(_))

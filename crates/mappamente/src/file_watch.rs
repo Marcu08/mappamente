@@ -29,7 +29,9 @@ pub fn same_path(left: &Path, right: &Path) -> bool {
 
 /// A watcher that notifies the GUI when the open file changes on disk.
 pub struct FileWatcher {
-    watcher: RecommendedWatcher,
+    /// `None` when the platform watcher cannot be created (for example an
+    /// exhausted inotify limit). The GUI still polls revisions periodically.
+    watcher: Option<RecommendedWatcher>,
     receiver: Receiver<FileEvent>,
     sender: Sender<FileEvent>,
     watching: Option<PathBuf>,
@@ -75,7 +77,7 @@ impl FileWatcher {
             },
             notify::Config::default(),
         )
-        .expect("file watcher should initialize on supported platforms");
+        .ok();
 
         Self {
             watcher,
@@ -87,17 +89,25 @@ impl FileWatcher {
 
     /// Watches `path`, replacing any previous watch.
     pub fn watch(&mut self, path: &Path) {
-        if self.watching.as_deref() == Some(path) {
+        let Some(watcher) = self.watcher.as_mut() else {
+            // Poll-only fallback: the GUI revision poll still detects changes.
+            return;
+        };
+        if self
+            .watching
+            .as_deref()
+            .is_some_and(|old| same_path(old, path))
+        {
             return;
         }
         // Stop watching the previous path so we do not accumulate watches.
         if let Some(old) = self.watching.take() {
-            let _ = self.watcher.unwatch(old.parent().unwrap_or(&old));
+            let _ = watcher.unwatch(old.parent().unwrap_or(&old));
         }
         // Drain stale events before switching paths.
         while self.receiver.try_recv().is_ok() {}
         let watch_path = path.parent().unwrap_or(path);
-        if let Err(error) = self.watcher.watch(watch_path, RecursiveMode::NonRecursive) {
+        if let Err(error) = watcher.watch(watch_path, RecursiveMode::NonRecursive) {
             let _ = self.sender.send(FileEvent::Error(format!(
                 "failed to watch {}: {error}",
                 watch_path.display()
@@ -109,8 +119,8 @@ impl FileWatcher {
 
     /// Stops watching.
     pub fn clear(&mut self) {
-        if let Some(path) = self.watching.take() {
-            let _ = self.watcher.unwatch(path.parent().unwrap_or(&path));
+        if let (Some(watcher), Some(path)) = (self.watcher.as_mut(), self.watching.take()) {
+            let _ = watcher.unwatch(path.parent().unwrap_or(&path));
         }
         while self.receiver.try_recv().is_ok() {}
     }
@@ -143,6 +153,20 @@ mod tests {
     use std::fs;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn watcher_without_a_backend_falls_back_to_polling() {
+        let (sender, receiver) = channel();
+        let mut watcher = FileWatcher {
+            watcher: None,
+            receiver,
+            sender,
+            watching: None,
+        };
+        watcher.watch(Path::new("missing.mappa"));
+        assert!(watcher.watching.is_none());
+        watcher.clear();
+    }
 
     #[test]
     fn watcher_reports_a_file_change() {

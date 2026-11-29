@@ -30,6 +30,8 @@ pub enum LayoutKind {
     Radial,
     /// All branches grow to the right of the root.
     Logical,
+    /// All branches grow downwards from the root (top-down tree).
+    Down,
 }
 
 /// A single node (topic) of the map.
@@ -149,6 +151,35 @@ pub struct Link {
     pub label: Option<String>,
 }
 
+/// A reference attached to the map: a URL or a local file (PDF, image, …).
+///
+/// Only the title and the location are stored; the file itself is never copied
+/// into the `.mappa` document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    /// Human-readable label shown in the sources panel.
+    pub title: String,
+    /// `http(s)://…` URL or a local file path.
+    pub location: String,
+}
+
+impl Source {
+    /// Whether the source points to a web URL instead of a local file.
+    #[must_use]
+    pub fn is_url(&self) -> bool {
+        self.location.starts_with("http://") || self.location.starts_with("https://")
+    }
+}
+
+/// Maximum number of sources stored in one map.
+pub const MAX_SOURCES: usize = 200;
+
+/// Maximum source title length, in characters.
+pub const MAX_SOURCE_TITLE_CHARS: usize = 500;
+
+/// Maximum source location length, in characters.
+pub const MAX_SOURCE_LOCATION_CHARS: usize = 4_096;
+
 /// A complete mind map document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MindMap {
@@ -171,6 +202,9 @@ pub struct MindMap {
     /// Reserved for future cross-branch links.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
+    /// Sources attached to the map (URLs or local files).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<Source>,
 }
 
 impl MindMap {
@@ -188,6 +222,7 @@ impl MindMap {
             modified_at: now,
             root: Node::new(root_text),
             links: Vec::new(),
+            sources: Vec::new(),
         }
     }
 
@@ -295,7 +330,18 @@ impl MindMap {
         if id == self.root.id {
             return Err(Error::RootRemoval);
         }
-        remove_in(&mut self.root, id).ok_or_else(|| Error::NodeNotFound(id.to_owned()))
+        // Links are stored separately from the tree. Collect every id in the
+        // removed subtree before detaching it so links cannot be left dangling
+        // (which would make the document invalid and impossible to save).
+        let mut removed_ids = HashSet::new();
+        if let Some(node) = self.find(id) {
+            collect_ids(node, &mut removed_ids);
+        }
+        let removed =
+            remove_in(&mut self.root, id).ok_or_else(|| Error::NodeNotFound(id.to_owned()))?;
+        self.links
+            .retain(|link| !removed_ids.contains(&link.from) && !removed_ids.contains(&link.to));
+        Ok(removed)
     }
 
     /// Moves a node below `new_parent` at `index` (clamped).
@@ -380,8 +426,25 @@ impl MindMap {
     }
 
     /// Changes the layout algorithm.
+    ///
+    /// Manual position overrides are cleared so the new algorithm places the
+    /// whole tree; otherwise a branch dragged in the previous layout would stay
+    /// frozen at its old absolute coordinates.
     pub fn set_layout(&mut self, layout: LayoutKind) {
         self.layout = layout;
+        self.clear_manual_positions();
+    }
+
+    /// Clears every manual position, returning the tree to the automatic layout
+    /// without changing the algorithm.
+    pub fn clear_manual_positions(&mut self) {
+        fn clear(node: &mut Node) {
+            node.pos = None;
+            for child in &mut node.children {
+                clear(child);
+            }
+        }
+        clear(&mut self.root);
     }
 
     /// Updates the modification timestamp.
@@ -454,7 +517,31 @@ impl MindMap {
                 return Err(Error::InvalidLink(link.from.clone(), link.to.clone()));
             }
         }
+        validate_sources(&self.sources)?;
         Ok(())
+    }
+
+    /// Appends a source to the map.
+    pub fn add_source(&mut self, source: Source) -> Result<()> {
+        if self
+            .sources
+            .iter()
+            .any(|existing| existing.location.eq_ignore_ascii_case(&source.location))
+        {
+            return Err(Error::Parse(
+                "a source with the same location already exists".to_owned(),
+            ));
+        }
+        self.sources.push(source);
+        Ok(())
+    }
+
+    /// Removes the source at `index`.
+    pub fn remove_source(&mut self, index: usize) -> Result<Source> {
+        if index >= self.sources.len() {
+            return Err(Error::Parse("source not found".to_owned()));
+        }
+        Ok(self.sources.remove(index))
     }
 
     fn fresh_node_id(&self) -> NodeId {
@@ -591,6 +678,52 @@ fn assign_fresh_ids(node: &mut Node, used: &mut HashSet<NodeId>) {
     }
 }
 
+fn validate_sources(sources: &[Source]) -> Result<()> {
+    if sources.len() > MAX_SOURCES {
+        return Err(Error::Parse(format!(
+            "too many sources ({} ; maximum {MAX_SOURCES})",
+            sources.len()
+        )));
+    }
+    let mut seen = HashSet::new();
+    for source in sources {
+        let title = source.title.trim();
+        let location = source.location.trim();
+        if title.is_empty() {
+            return Err(Error::Parse("a source has an empty title".to_owned()));
+        }
+        if location.is_empty() {
+            return Err(Error::Parse("a source has an empty location".to_owned()));
+        }
+        if !seen.insert(location.to_ascii_lowercase()) {
+            return Err(Error::Parse(format!(
+                "duplicate source location {location:?}"
+            )));
+        }
+        if title.chars().count() > MAX_SOURCE_TITLE_CHARS {
+            return Err(Error::Parse(format!(
+                "a source title is too long ({} characters; maximum {MAX_SOURCE_TITLE_CHARS})",
+                title.chars().count()
+            )));
+        }
+        if location.chars().count() > MAX_SOURCE_LOCATION_CHARS {
+            return Err(Error::Parse(format!(
+                "a source location is too long ({} characters; maximum {MAX_SOURCE_LOCATION_CHARS})",
+                location.chars().count()
+            )));
+        }
+        if let Some((scheme, _)) = location.split_once("://")
+            && !scheme.eq_ignore_ascii_case("http")
+            && !scheme.eq_ignore_ascii_case("https")
+        {
+            return Err(Error::Parse(format!(
+                "unsupported source URL scheme {scheme:?}; use http or https"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_node<'a>(node: &'a Node, seen: &mut HashSet<&'a str>) -> Result<()> {
     if !is_valid_id(&node.id) {
         return Err(Error::InvalidId(node.id.clone()));
@@ -652,6 +785,61 @@ mod tests {
     }
 
     #[test]
+    fn changing_layout_clears_manual_positions() {
+        let mut map = MindMap::new("Test", "Root");
+        let root = map.root.id.clone();
+        let child = map.add_child(&root, "Child").unwrap();
+        map.set_pos(&child, Some([900.0, 400.0])).unwrap();
+        map.set_layout(LayoutKind::Logical);
+        assert_eq!(map.find(&child).unwrap().pos, None);
+
+        map.set_pos(&child, Some([900.0, 400.0])).unwrap();
+        map.clear_manual_positions();
+        assert_eq!(map.find(&child).unwrap().pos, None);
+    }
+
+    #[test]
+    fn sources_are_validated_and_deduplicated() {
+        let mut map = MindMap::new("Test", "Root");
+        map.add_source(Source {
+            title: "Paper".to_owned(),
+            location: "https://example.com/paper.pdf".to_owned(),
+        })
+        .unwrap();
+        assert!(map.validate().is_ok());
+        assert!(map.sources[0].is_url());
+        assert!(
+            map.add_source(Source {
+                title: "Duplicate".to_owned(),
+                location: "HTTPS://EXAMPLE.COM/PAPER.PDF".to_owned(),
+            })
+            .is_err()
+        );
+        map.sources.push(Source {
+            title: "Duplicate".to_owned(),
+            location: "HTTPS://EXAMPLE.COM/PAPER.PDF".to_owned(),
+        });
+        assert!(matches!(map.validate(), Err(Error::Parse(_))));
+        map.sources.pop();
+
+        map.add_source(Source {
+            title: "Image".to_owned(),
+            location: r"C:\docs\image.png".to_owned(),
+        })
+        .unwrap();
+        assert!(!map.sources[1].is_url());
+        let removed = map.remove_source(1).unwrap();
+        assert_eq!(removed.title, "Image");
+        assert!(map.remove_source(9).is_err());
+
+        map.sources.push(Source {
+            title: "Bad scheme".to_owned(),
+            location: "ftp://example.com/file".to_owned(),
+        });
+        assert!(matches!(map.validate(), Err(Error::Parse(_))));
+    }
+
+    #[test]
     fn add_find_parent_and_depth() {
         let (mut map, a, _b) = map_with_children();
         assert_eq!(map.find(&a).unwrap().text, "A");
@@ -697,6 +885,30 @@ mod tests {
         assert!(map.find(&a).is_none());
         assert!(map.find(&a1).is_none());
         assert_eq!(map.node_count(), 2);
+    }
+
+    #[test]
+    fn removing_a_linked_subtree_purges_its_links() {
+        let (mut map, a, b) = map_with_children();
+        let a1 = map.add_child(&a, "A1").unwrap();
+        map.links.push(Link {
+            from: a1.clone(),
+            to: b.clone(),
+            label: None,
+        });
+        map.links.push(Link {
+            from: b.clone(),
+            to: a.clone(),
+            label: None,
+        });
+        assert!(map.validate().is_ok());
+
+        // Both links touch the removed subtree (a1 is inside a; a is the root
+        // of the removed branch). Removing it must keep the document valid.
+        map.remove(&a).unwrap();
+        assert!(map.links.is_empty());
+        assert!(map.validate().is_ok());
+        assert!(crate::io::json::to_string(&map).is_ok());
     }
 
     #[test]

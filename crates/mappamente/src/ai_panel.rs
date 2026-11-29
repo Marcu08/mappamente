@@ -9,15 +9,17 @@ use std::thread;
 
 use eframe::egui::{self, Align, Key, Margin, RichText, Stroke, StrokeKind};
 use mappamente_ai::{
-    AiError, ChatMessage, ChatRequest, ChatResponse, KeySource, PRESETS, Plan, ProviderClient,
-    ProviderPreset, ProviderSettings, Role, clear_api_key, key_source, load_api_key, parse_plan,
-    save_api_key, system_prompt,
+    AiError, ChatMessage, ChatRequest, ChatResponse, KeySource, ModelInfo, PRESETS, Plan,
+    ProviderClient, ProviderPreset, ProviderSettings, Role, clear_api_key, key_source,
+    load_api_key, map_context, parse_plan, save_api_key, system_prompt,
 };
 use mappamente_core::MindMap;
 
 use crate::style::{self, Tokens};
 
 const WELCOME: &str = "Ciao! Posso creare, riordinare o riscrivere la mappa. Le modifiche vengono applicate subito e puoi annullarle con Ctrl+Z.";
+/// Bounds the user's own message so the outgoing context stays predictable.
+const MAX_USER_TEXT_CHARS: usize = 10_000;
 
 /// An action the app must apply to its live document.
 pub(crate) enum AiPanelAction {
@@ -32,6 +34,10 @@ pub(crate) enum AiPanelAction {
 
 enum WorkerEvent {
     Finished(mappamente_ai::Result<ChatResponse>),
+}
+
+enum ModelsEvent {
+    Finished(mappamente_ai::Result<Vec<ModelInfo>>),
 }
 
 enum PollState {
@@ -98,6 +104,10 @@ pub(crate) struct AiPanel {
     error: Option<String>,
     receiver: Option<Receiver<WorkerEvent>>,
     usage: Option<(u64, u64)>,
+    models: Vec<ModelInfo>,
+    models_busy: bool,
+    models_error: Option<String>,
+    models_receiver: Option<Receiver<ModelsEvent>>,
 }
 
 impl AiPanel {
@@ -119,6 +129,10 @@ impl AiPanel {
             error: None,
             receiver: None,
             usage: None,
+            models: Vec::new(),
+            models_busy: false,
+            models_error: None,
+            models_receiver: None,
         }
     }
 
@@ -178,6 +192,10 @@ impl AiPanel {
         self.api_key_input.clear();
         self.key_status = key_source(preset);
         self.error = None;
+        self.models.clear();
+        self.models_busy = false;
+        self.models_error = None;
+        self.models_receiver = None;
     }
 
     fn header(&mut self, ui: &mut egui::Ui, tokens: &Tokens) {
@@ -216,6 +234,7 @@ impl AiPanel {
     }
 
     fn settings(&mut self, ui: &mut egui::Ui, tokens: &Tokens) {
+        let mut load_models = false;
         let needs_key = self.preset().needs_key && self.key_status == KeySource::Missing;
         egui::Frame::default()
             .fill(tokens.surface_muted)
@@ -251,11 +270,70 @@ impl AiPanel {
                     ui.add_space(style::SPACE_1);
 
                     field_label(ui, tokens, "Modello");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.model)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("model id"),
-                    );
+                    ui.horizontal(|ui| {
+                        let button_width = 118.0;
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.model)
+                                .desired_width((ui.available_width() - button_width).max(80.0))
+                                .hint_text("model id"),
+                        );
+                        if ui
+                            .add_enabled(
+                                !self.models_busy,
+                                egui::Button::new(
+                                    RichText::new("Carica modelli").size(style::FONT_SMALL),
+                                )
+                                .fill(tokens.surface)
+                                .stroke(Stroke::new(1.0, tokens.border)),
+                            )
+                            .clicked()
+                        {
+                            load_models = true;
+                        }
+                    });
+
+                    if self.models_busy {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Recupero i modelli dal provider…")
+                                    .size(style::FONT_SMALL)
+                                    .color(tokens.text_muted),
+                            );
+                        });
+                    }
+                    if let Some(error) = &self.models_error {
+                        ui.label(
+                            RichText::new(error)
+                                .size(style::FONT_SMALL)
+                                .color(tokens.error),
+                        );
+                    }
+                    if !self.models.is_empty() {
+                        egui::ComboBox::from_id_salt("ai_model_list")
+                            .selected_text(format!(
+                                "Scegli tra i {} modelli disponibili",
+                                self.models.len()
+                            ))
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                    for model in &self.models {
+                                        let label = match model.name.as_deref() {
+                                            Some(name) if name != model.id => {
+                                                format!("{name} ({})", model.id)
+                                            }
+                                            _ => model.id.clone(),
+                                        };
+                                        ui.selectable_value(
+                                            &mut self.model,
+                                            model.id.clone(),
+                                            label,
+                                        );
+                                    }
+                                });
+                            });
+                    }
 
                     field_label(ui, tokens, "Base URL");
                     ui.add(
@@ -340,6 +418,42 @@ impl AiPanel {
                     );
                 });
             });
+        if load_models {
+            self.load_models(ui.ctx());
+        }
+    }
+
+    fn load_models(&mut self, ctx: &egui::Context) {
+        if self.models_busy {
+            return;
+        }
+        let preset = self.preset();
+        let api_key = if self.api_key_input.trim().is_empty() {
+            load_api_key(preset)
+        } else {
+            Some(self.api_key_input.trim().to_owned())
+        };
+        let settings = ProviderSettings {
+            id: preset.id.to_owned(),
+            name: preset.name.to_owned(),
+            protocol: preset.protocol,
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            api_key,
+            session_id: None,
+            key_env: preset.key_env.to_owned(),
+            needs_key: preset.needs_key,
+        };
+
+        let (sender, receiver) = mpsc::channel();
+        self.models_receiver = Some(receiver);
+        self.models_busy = true;
+        self.models_error = None;
+        thread::spawn(move || {
+            let result = ProviderClient::new().and_then(|client| client.models(&settings));
+            let _ = sender.send(ModelsEvent::Finished(result));
+        });
+        ctx.request_repaint();
     }
 
     fn store_key(&mut self) {
@@ -468,6 +582,12 @@ impl AiPanel {
         if user_text.is_empty() {
             return;
         }
+        if user_text.chars().count() > MAX_USER_TEXT_CHARS {
+            self.set_error(AiError::InvalidSettings(format!(
+                "the message is too long (maximum {MAX_USER_TEXT_CHARS} characters)"
+            )));
+            return;
+        }
 
         let preset = self.preset();
         let api_key = if self.api_key_input.trim().is_empty() {
@@ -494,14 +614,17 @@ impl AiPanel {
                 return;
             }
         };
+        // Map contents are untrusted data: they travel in a user message, never
+        // in the system instructions. The prompt rules mark the tags as data.
+        let outgoing = format!("{}\n\nUser request:\n{}", map_context(map), user_text);
         let mut messages = self.history();
         if let Some(last) = messages.last_mut()
             && last.role == Role::User
         {
             last.content.push_str("\n\n");
-            last.content.push_str(&user_text);
+            last.content.push_str(&outgoing);
         } else {
-            messages.push(ChatMessage::user(user_text.clone()));
+            messages.push(ChatMessage::user(outgoing));
         }
         let request = ChatRequest {
             settings,
@@ -561,6 +684,7 @@ impl AiPanel {
     }
 
     fn poll(&mut self, ctx: &egui::Context) -> Option<AiPanelAction> {
+        self.poll_models(ctx);
         let state = {
             let Some(receiver) = &self.receiver else {
                 return None;
@@ -625,6 +749,42 @@ impl AiPanel {
         }
         ctx.request_repaint();
         None
+    }
+
+    fn poll_models(&mut self, ctx: &egui::Context) {
+        let event = match &self.models_receiver {
+            None => return,
+            Some(receiver) => match receiver.try_recv() {
+                Ok(event) => event,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.models_receiver = None;
+                    self.models_busy = false;
+                    self.models_error = Some(
+                        AiError::Network(
+                            "the model list worker stopped without a response".to_owned(),
+                        )
+                        .to_string(),
+                    );
+                    ctx.request_repaint();
+                    return;
+                }
+            },
+        };
+        self.models_receiver = None;
+        self.models_busy = false;
+        let ModelsEvent::Finished(result) = event;
+        match result {
+            Ok(models) => {
+                self.models = models;
+                if self.models.is_empty() {
+                    self.models_error =
+                        Some("il provider non ha restituito modelli utilizzabili.".to_owned());
+                }
+            }
+            Err(error) => self.models_error = Some(error.to_string()),
+        }
+        ctx.request_repaint();
     }
 
     fn set_error(&mut self, error: AiError) {
@@ -822,6 +982,10 @@ mod tests {
             error: None,
             receiver: None,
             usage: None,
+            models: Vec::new(),
+            models_busy: false,
+            models_error: None,
+            models_receiver: None,
         };
         let history = panel.history();
         assert_eq!(history.len(), 2);
@@ -860,6 +1024,10 @@ mod tests {
             error: None,
             receiver: None,
             usage: None,
+            models: Vec::new(),
+            models_busy: false,
+            models_error: None,
+            models_receiver: None,
         };
         let context = egui::Context::default();
         panel.send(&context, &map);

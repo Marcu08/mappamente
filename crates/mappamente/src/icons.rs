@@ -17,6 +17,8 @@ pub(crate) enum Icon {
     Redo,
     Fit,
     Ai,
+    Sources,
+    Export,
     Layout,
     Theme,
     Grid,
@@ -46,6 +48,8 @@ pub(crate) fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Redo => ctx.redo(),
         Icon::Fit => ctx.fit(),
         Icon::Ai => ctx.ai(),
+        Icon::Sources => ctx.sources(),
+        Icon::Export => ctx.export(),
         Icon::Layout => ctx.layout(),
         Icon::Theme => ctx.theme(),
         Icon::Grid => ctx.grid(),
@@ -265,6 +269,31 @@ impl<'p> IconCtx<'p> {
             4,
             -std::f32::consts::FRAC_PI_2,
         ));
+    }
+
+    fn sources(&self) {
+        // A document with text lines: the attached reference.
+        let page = Rect::from_min_max(self.p(5.0, 3.0), self.p(19.0, 21.0));
+        self.rect_stroke(page, 2);
+        // Folded corner.
+        self.line(self.p(14.0, 3.0), self.p(14.0, 8.0));
+        self.line(self.p(14.0, 8.0), self.p(19.0, 8.0));
+        // Text lines.
+        self.line(self.p(8.0, 11.0), self.p(16.0, 11.0));
+        self.line(self.p(8.0, 15.0), self.p(16.0, 15.0));
+        self.line(self.p(8.0, 19.0), self.p(13.0, 19.0));
+    }
+
+    fn export(&self) {
+        // Tray with an arrow leaving upwards: export.
+        self.line(self.p(4.5, 13.5), self.p(4.5, 20.0));
+        self.line(self.p(4.5, 20.0), self.p(19.5, 20.0));
+        self.line(self.p(19.5, 20.0), self.p(19.5, 13.5));
+        self.line(self.p(12.0, 16.0), self.p(12.0, 4.5));
+        let tip = self.p(12.0, 2.5);
+        let left = self.p(7.5, 8.0);
+        let right = self.p(16.5, 8.0);
+        self.polygon_fill(&[tip, left, right]);
     }
 
     fn layout(&self) {

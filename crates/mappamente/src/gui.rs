@@ -6,7 +6,7 @@
 //! redo, coalesced drags and dirty tracking are shared with the core.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -19,12 +19,14 @@ use mappamente_core::Editor;
 use mappamente_core::io;
 use mappamente_core::io::recovery::RecoveryCandidate;
 use mappamente_core::layout::{Layout, LayoutNode, LayoutOptions, Metrics};
-use mappamente_core::model::{LayoutKind, MindMap, Node, NodeId};
+use mappamente_core::model::{LayoutKind, MindMap, Node, NodeId, Source};
 use mappamente_core::theme::{Palette, parse_hex};
 
 use crate::ai_panel::{AiPanel, AiPanelAction};
+use crate::export;
 use crate::file_watch::{FileEvent, FileWatcher, same_path};
 use crate::icons::{self, Icon};
+use crate::recent_docs::RecentDocs;
 use crate::style::{self, Tokens};
 use crate::ui_prefs::UiPrefs;
 
@@ -39,9 +41,16 @@ const RECOVERY_INTERVAL_MS: u64 = 15_000;
 /// Interval between proactive polls of the on-disk revision, so external
 /// changes that the watcher misses are still detected.
 const REVISION_POLL_INTERVAL_MS: u64 = 2_000;
+/// Maximum width of the centred launcher column.
+const LAUNCHER_COLUMN_MAX_WIDTH: f32 = 720.0;
 
 /// Opens the editor, optionally loading `initial`.
 pub fn run(initial: Option<PathBuf>) -> Result<()> {
+    // Make double-clicking a `.mappa` file work without requiring admin rights.
+    // The registry entry points at this executable, so it follows portable
+    // builds that move around.
+    let _ = crate::file_assoc::register_mappa_association();
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 600.0])
@@ -93,7 +102,36 @@ struct FitAnimation {
     to_center: mappamente_core::Point,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportFormat {
+    Svg,
+    Pdf,
+    Jpeg,
+}
+
+/// Which top-level view the window is showing. The editor stays in memory
+/// while the launcher is visible, so unsaved work is never discarded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Screen {
+    Launcher,
+    Editor,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LauncherAction {
+    New,
+    Open,
+    Guide,
+    Back,
+    OpenRecent(usize),
+    RemoveRecent(usize),
+}
+
 struct MappamenteApp {
+    screen: Screen,
+    /// Whether the launcher was opened from an existing editor document.
+    launcher_can_return: bool,
+    recent: RecentDocs,
     editor: Editor,
     path: Option<PathBuf>,
     kind: LayoutKind,
@@ -117,6 +155,9 @@ struct MappamenteApp {
     ai: AiPanel,
     ai_open: bool,
     ai_width: f32,
+    sources_open: bool,
+    source_title_input: String,
+    source_location_input: String,
     prefs: UiPrefs,
     system_theme: Option<String>,
     known_nodes: HashSet<String>,
@@ -145,23 +186,38 @@ impl MappamenteApp {
     fn new(initial: Option<PathBuf>, system_theme: Option<String>) -> Self {
         let prefs = UiPrefs::load();
         let default_theme = prefs.theme_or(system_theme.as_deref());
+        let mut recent = RecentDocs::load();
         let mut error = None;
         let now_ms = now_ms();
+        // An explicit file (CLI or file association) opens straight into the
+        // editor when it loads. If it cannot be opened, fall back to the
+        // launcher so the error is shown in the open instead of an empty map.
         let (map, path, pending_recovery, base_revision) = match initial {
             Some(path) => {
                 let recovery = io::recovery::read_recovery(&path).ok().flatten();
                 match io::load_path(&path) {
                     Ok(map) => {
+                        if recent.remember(&path, &map.title) {
+                            recent.save();
+                        }
                         let base = Some(map.modified_at);
                         (map, Some(path), recovery, base)
                     }
                     Err(load_error) => {
                         error = Some(format!("Could not open {}: {load_error}", path.display()));
-                        (welcome_map(&default_theme), None, recovery, None)
+                        (blank_map(&default_theme), None, recovery, None)
                     }
                 }
             }
-            None => (welcome_map(&default_theme), None, None, None),
+            None => (blank_map(&default_theme), None, None, None),
+        };
+        // Keep the editor screen when a recovery snapshot exists even if the
+        // saved file could not be opened: handle_recovery is only called there,
+        // and the snapshot may be the user's only copy.
+        let screen = if path.is_some() || pending_recovery.is_some() {
+            Screen::Editor
+        } else {
+            Screen::Launcher
         };
 
         let selected = Some(map.root.id.clone());
@@ -178,6 +234,9 @@ impl MappamenteApp {
         }
 
         Self {
+            screen,
+            launcher_can_return: false,
+            recent,
             editor,
             path,
             kind,
@@ -201,6 +260,9 @@ impl MappamenteApp {
             ai: AiPanel::new(),
             ai_open: false,
             ai_width: 380.0,
+            sources_open: false,
+            source_title_input: String::new(),
+            source_location_input: String::new(),
             prefs,
             system_theme,
             known_nodes: HashSet::new(),
@@ -229,6 +291,9 @@ impl MappamenteApp {
         }
         match io::load_path(&path) {
             Ok(map) => {
+                self.remember_path(&path, &map.title);
+                self.screen = Screen::Editor;
+                self.launcher_can_return = false;
                 self.kind = map.layout;
                 self.theme = Palette::by_name(&map.theme).name.to_owned();
                 self.tokens = Tokens::for_theme(&self.theme);
@@ -277,18 +342,33 @@ impl MappamenteApp {
         }
     }
 
+    /// Creates an empty document.
     fn new_map(&mut self) {
+        let theme = self.prefs.theme_or(self.system_theme.as_deref());
+        let mut map = MindMap::new("Untitled map", "Central idea");
+        map.theme = theme;
+        self.replace_document(map);
+    }
+
+    /// Explicitly loads the tutorial map. Nothing loads it automatically.
+    fn open_guide(&mut self) {
+        let theme = self.prefs.theme_or(self.system_theme.as_deref());
+        let map = welcome_map(&theme);
+        self.replace_document(map);
+    }
+
+    /// Swaps in `map` only after the user accepts losing unsaved changes.
+    fn replace_document(&mut self, map: MindMap) {
         self.commit_editing();
         if !self.confirm_discard() {
             return;
         }
-        let theme = self.prefs.theme_or(self.system_theme.as_deref());
-        let mut map = MindMap::new("Untitled map", "Central idea");
-        map.theme = theme;
         let root = map.root.id.clone();
         self.kind = map.layout;
         self.editor = Editor::new(map);
         self.editor.mark_dirty();
+        self.screen = Screen::Editor;
+        self.launcher_can_return = false;
         self.path = None;
         self.selected = Some(root);
         self.error = None;
@@ -312,6 +392,34 @@ impl MappamenteApp {
         self.last_revision_poll_ms = now;
         self.after_change();
         self.fit_pending = true;
+    }
+
+    /// Records an opened/saved document in the local recent list.
+    fn remember_path(&mut self, path: &Path, title: &str) {
+        if self.recent.remember(path, title) {
+            self.recent.save();
+        }
+    }
+
+    /// On Save As, drop the old path so the same document cannot appear twice.
+    fn replace_recent_path(&mut self, old: Option<&Path>, path: &Path, title: &str) {
+        let mut changed = false;
+        if let Some(old) = old
+            && !same_path(old, path)
+        {
+            changed |= self.recent.forget(old);
+        }
+        changed |= self.recent.remember(path, title);
+        if changed {
+            self.recent.save();
+        }
+    }
+
+    /// Shows the launcher without discarding the document in the editor.
+    fn show_launcher(&mut self) {
+        self.commit_editing();
+        self.launcher_can_return = self.screen == Screen::Editor;
+        self.screen = Screen::Launcher;
     }
 
     fn save(&mut self) {
@@ -440,12 +548,16 @@ impl MappamenteApp {
                 }
             }
             Err(error) => {
+                // Autosave runs every frame. Without recording the attempt, a
+                // failing save is retried on every frame until it succeeds.
+                self.last_autosave_time_ms = now_ms();
                 self.error = Some(format!("Could not save {}: {error}", path.display()));
             }
         }
     }
 
     fn on_save_success(&mut self, path: PathBuf, new_revision: u64) {
+        let old_path = self.path.clone();
         self.editor.mark_saved();
         self.path = Some(path.clone());
         self.base_revision = Some(new_revision);
@@ -457,6 +569,8 @@ impl MappamenteApp {
         if let Err(error) = io::recovery::cleanup_recovery(&path) {
             eprintln!("mappamente: could not remove recovery file: {error}");
         }
+        let title = self.map().title.clone();
+        self.replace_recent_path(old_path.as_deref(), &path, &title);
     }
 
     fn confirm_discard(&self) -> bool {
@@ -514,9 +628,26 @@ impl MappamenteApp {
             return;
         }
         self.last_recovery_time_ms = now;
-        if let Err(error) = io::recovery::write_recovery(&path, self.map()) {
+        // include the in-progress text edit: a crash while typing is exactly
+        // when recovery matters, and the live map still holds the old label.
+        if let Err(error) = io::recovery::write_recovery(&path, &self.recovery_map()) {
             eprintln!("mappamente: could not write recovery snapshot: {error}");
         }
+    }
+
+    /// A copy of the document with the pending text edit applied, used only
+    /// for recovery snapshots. The live editor is never modified here.
+    fn recovery_map(&self) -> MindMap {
+        let mut map = self.map().clone();
+        if let Some(edit) = &self.editing {
+            let text = edit.buffer.trim();
+            if !text.is_empty()
+                && let Some(node) = map.find_mut(&edit.id)
+            {
+                node.text = text.to_owned();
+            }
+        }
+        map
     }
 
     /// Checks for file-system events from the watcher and acts on real external
@@ -683,15 +814,24 @@ impl MappamenteApp {
         let choice = rfd::MessageDialog::new()
             .set_title("Recover unsaved changes?")
             .set_description(format!(
-                "A newer recovery snapshot was found for {file}.\n\nIt was saved at {} because Mappamente did not shut down cleanly. Restore it?",
-                format_timestamp(candidate.recovered_at)
+                "A newer recovery snapshot was found for {file}.\n\nIt was saved {} because Mappamente did not shut down cleanly. Restore it?",
+                recovery_age(candidate.recovered_at)
             ))
             .set_level(rfd::MessageLevel::Warning)
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
 
         if choice == rfd::MessageDialogResult::Yes {
+            let original_path = candidate.original_path.clone();
             let map = candidate.map;
+            // The saved file may be missing: make the recovered document
+            // current at its original path so it can be saved and watched.
+            self.path = Some(original_path.clone());
+            self.file_watcher.watch(&original_path);
+            self.base_revision = None;
+            self.last_seen_revision = None;
+            self.diverged_revision = None;
+            self.launcher_can_return = true;
             self.kind = map.layout;
             self.theme = Palette::by_name(&map.theme).name.to_owned();
             self.tokens = Tokens::for_theme(&self.theme);
@@ -711,8 +851,8 @@ impl MappamenteApp {
             self.nodes_initialized = false;
             self.fit_pending = true;
             self.error = Some(format!(
-                "Recovered unsaved changes from {}.",
-                format_timestamp(candidate.recovered_at)
+                "Recovered unsaved changes saved {}.",
+                recovery_age(candidate.recovered_at)
             ));
         }
     }
@@ -846,6 +986,246 @@ impl MappamenteApp {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(windows)]
+    fn associate_mappa_files(&mut self) {
+        match crate::file_assoc::register_mappa_association() {
+            Ok(()) => {
+                rfd::MessageDialog::new()
+                    .set_title("Mappamente")
+                    .set_description(
+                        "Fatto: i file .mappa ora si aprono con Mappamente.\n\nSe Explorer non aggiorna subito l'icona, riavvia Esplora risorse.",
+                    )
+                    .set_level(rfd::MessageLevel::Info)
+                    .show();
+            }
+            Err(error) => {
+                self.error = Some(format!("Impossibile associare i file .mappa: {error}"));
+            }
+        }
+    }
+
+    fn sources_window(&mut self, ctx: &egui::Context) {
+        if !self.sources_open {
+            return;
+        }
+        let tokens = self.tokens;
+        let sources = self.editor.map().sources.clone();
+        let mut open = self.sources_open;
+        let mut add_paths: Vec<PathBuf> = Vec::new();
+        let mut add_url: Option<(String, String)> = None;
+        let mut remove: Option<usize> = None;
+        let mut open_target: Option<String> = None;
+
+        egui::Window::new("Fonti")
+            .id(egui::Id::unique("mappamente_sources"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(460.0)
+            .min_width(340.0)
+            .frame(
+                egui::Frame::default()
+                    .fill(tokens.bg)
+                    .stroke(Stroke::new(1.0, tokens.border))
+                    .corner_radius(CornerRadius::same(style::RADIUS_PANEL))
+                    .shadow(tokens.floating_shadow())
+                    .inner_margin(egui::Margin::symmetric(14, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Fonti della mappa")
+                        .strong()
+                        .size(style::FONT_TITLE)
+                        .color(tokens.text),
+                );
+                ui.label(
+                    RichText::new(
+                        "Aggiungi PDF, immagini o link. Restano riferimenti: i file non vengono copiati nel .mappa.",
+                    )
+                    .size(style::FONT_SMALL)
+                    .color(tokens.text_muted),
+                );
+                ui.add_space(style::SPACE_2);
+
+                if sources.is_empty() {
+                    ui.label(
+                        RichText::new("Nessuna fonte ancora.")
+                            .italics()
+                            .size(style::FONT_SMALL)
+                            .color(tokens.text_faint),
+                    );
+                } else {
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        for (index, source) in sources.iter().enumerate() {
+                            egui::Frame::default()
+                                .fill(tokens.surface_muted)
+                                .corner_radius(CornerRadius::same(style::RADIUS_CONTROL))
+                                .inner_margin(egui::Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(source_kind(source))
+                                                .strong()
+                                                .size(style::FONT_SMALL)
+                                                .color(tokens.accent),
+                                        );
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(&source.title)
+                                                    .size(style::FONT_BUTTON)
+                                                    .color(tokens.text),
+                                            );
+                                            ui.label(
+                                                RichText::new(truncate(&source.location, 58))
+                                                    .size(style::FONT_SMALL)
+                                                    .color(tokens.text_faint),
+                                            )
+                                            .on_hover_text(&source.location);
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("Rimuovi").clicked() {
+                                                    remove = Some(index);
+                                                }
+                                                if ui.small_button("Apri").clicked() {
+                                                    open_target = Some(source.location.clone());
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                    });
+                }
+
+                ui.add_space(style::SPACE_2);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Aggiungi file…").clicked()
+                        && let Some(paths) = rfd::FileDialog::new()
+                            .add_filter(
+                                "Fonti",
+                                &[
+                                    "pdf", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif",
+                                    "tiff", "txt", "md", "csv", "doc", "docx", "ppt", "pptx",
+                                ],
+                            )
+                            .pick_files()
+                    {
+                        add_paths = paths;
+                    }
+                    ui.label(
+                        RichText::new("PDF, immagini e documenti")
+                            .size(style::FONT_SMALL)
+                            .color(tokens.text_faint),
+                    );
+                });
+
+                ui.add_space(style::SPACE_1);
+                ui.label(
+                    RichText::new("Aggiungi URL")
+                        .size(style::FONT_SMALL)
+                        .color(tokens.text_muted),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.source_title_input)
+                            .desired_width(140.0)
+                            .hint_text("Titolo (opzionale)"),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.source_location_input)
+                            .desired_width((ui.available_width() - 70.0).max(100.0))
+                            .hint_text("https://…"),
+                    );
+                    if ui.button("Aggiungi").clicked()
+                        && !self.source_location_input.trim().is_empty()
+                    {
+                        add_url = Some((
+                            self.source_title_input.clone(),
+                            self.source_location_input.clone(),
+                        ));
+                    }
+                });
+            });
+
+        self.sources_open = open;
+        if let Some(index) = remove {
+            self.remove_source(index);
+        }
+        if let Some(target) = open_target {
+            self.open_source(&target);
+        }
+        if let Some((title, location)) = add_url {
+            self.add_url_source(&title, &location);
+        }
+        if !add_paths.is_empty() {
+            self.add_file_sources(&add_paths);
+        }
+    }
+
+    fn add_file_sources(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            let title = source_title_from_path(path);
+            let location = path.to_string_lossy().into_owned();
+            self.add_source(title, location);
+        }
+    }
+
+    fn add_url_source(&mut self, title: &str, location: &str) {
+        let mut location = location.trim().to_owned();
+        if !location.contains("://")
+            && !Path::new(&location).exists()
+            && !Path::new(&location).is_absolute()
+            && !location.contains('\\')
+        {
+            location = format!("https://{location}");
+        }
+        if !location.starts_with("http://") && !location.starts_with("https://") {
+            self.error = Some(format!("URL non valido: {location}"));
+            return;
+        }
+        self.add_source(title.to_owned(), location);
+    }
+
+    fn add_source(&mut self, title: String, location: String) {
+        let location = location.trim().to_owned();
+        if location.is_empty() {
+            return;
+        }
+        let title = title.trim().to_owned();
+        let title = if title.is_empty() {
+            source_title_from_location(&location)
+        } else {
+            title
+        };
+        if matches!(
+            self.apply("Aggiungi fonte", |map| map
+                .add_source(Source { title, location })),
+            Some(())
+        ) {
+            self.source_title_input.clear();
+            self.source_location_input.clear();
+        }
+    }
+
+    fn remove_source(&mut self, index: usize) {
+        let _ = self.apply("Rimuovi fonte", |map| map.remove_source(index));
+    }
+
+    fn open_source(&mut self, location: &str) {
+        let is_url = location.starts_with("http://") || location.starts_with("https://");
+        if !is_url && !Path::new(location).exists() {
+            self.error = Some(format!("Fonte non trovata: {location}"));
+            return;
+        }
+        match launch_external(location) {
+            Ok(()) => self.error = None,
+            Err(error) => self.error = Some(format!("Impossibile aprire la fonte: {error}")),
         }
     }
 
@@ -1004,6 +1384,23 @@ impl MappamenteApp {
         }
     }
 
+    fn handle_launcher_keys(&mut self, context: &egui::Context) {
+        if context.egui_wants_keyboard_input() {
+            return;
+        }
+        if context.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::N)) {
+            self.new_map();
+        }
+        if context.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::O)) {
+            self.pick_file();
+        }
+        if self.launcher_can_return
+            && context.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.screen = Screen::Editor;
+        }
+    }
+
     fn handle_keys(&mut self, context: &egui::Context) {
         if self.editing.is_some() || context.egui_wants_keyboard_input() {
             return;
@@ -1019,6 +1416,9 @@ impl MappamenteApp {
                 self.commit_editing();
             }
             self.ai_open = !self.ai_open;
+        }
+        if context.input_mut(|input| input.consume_key(command_shift, Key::F)) {
+            self.sources_open = !self.sources_open;
         }
         if context.input_mut(|input| input.consume_key(command_shift, Key::Z)) {
             self.redo();
@@ -1084,15 +1484,14 @@ impl MappamenteApp {
     }
 
     fn update_window_title(&mut self, context: &egui::Context) {
-        let file = self
+        let label = self
             .path
-            .as_ref()
-            .and_then(|path| path.file_name())
+            .as_deref()
+            .and_then(Path::file_name)
             .and_then(|name| name.to_str())
             .map(str::to_owned)
             .unwrap_or_else(|| self.map().title.clone());
-        let dirty = if self.editor.is_dirty() { " *" } else { "" };
-        let title = format!("{APP_NAME} — {file}{dirty}");
+        let title = window_title(self.screen, &label, self.editor.is_dirty());
         if title != self.window_title {
             context.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
@@ -1106,6 +1505,208 @@ impl MappamenteApp {
         }
         style::apply(context, &self.tokens, self.prefs.animations);
         self.applied_style = Some(key);
+    }
+
+    /// The launcher: recent documents plus the three explicit entry points.
+    /// The editor underneath is left untouched.
+    fn launcher(&mut self, ui: &mut egui::Ui) {
+        let tokens = self.tokens;
+        let mut action = None;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::default().fill(tokens.bg))
+            .show(ui, |ui| {
+                // Vertical scrolling keeps long lists reachable on short
+                // windows; the width adapts to the window instead of clipping.
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            let column = launcher_column_width(ui.available_width());
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(column, 0.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.add_space(44.0);
+                                    ui.label(
+                                        RichText::new(APP_NAME)
+                                            .size(28.0)
+                                            .color(tokens.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "Crea una mappa o riprendi da dove eri rimasto.",
+                                        )
+                                        .color(tokens.text_muted),
+                                    );
+                                    ui.add_space(style::SPACE_5);
+
+                                    // Wrapping moves buttons to the next line when
+                                    // they no longer fit, so none is cut off.
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.button("Nuova mappa · Ctrl+N").clicked() {
+                                            action = Some(LauncherAction::New);
+                                        }
+                                        if ui.button("Apri mappa… · Ctrl+O").clicked() {
+                                            action = Some(LauncherAction::Open);
+                                        }
+                                        if ui.button("Guida rapida").clicked() {
+                                            action = Some(LauncherAction::Guide);
+                                        }
+                                        if self.launcher_can_return
+                                            && ui.button("Torna all'editor").clicked()
+                                        {
+                                            action = Some(LauncherAction::Back);
+                                        }
+                                    });
+                                    ui.add_space(style::SPACE_5);
+
+                                    if let Some(error) = &self.error {
+                                        ui.label(RichText::new(error).color(tokens.error));
+                                        ui.add_space(style::SPACE_3);
+                                    }
+
+                                    ui.label(
+                                        RichText::new("Recenti")
+                                            .size(style::FONT_BODY)
+                                            .color(tokens.text),
+                                    );
+                                    ui.add_space(style::SPACE_2);
+
+                                    if self.recent.is_empty() {
+                                        ui.label(
+                                            RichText::new(
+                                                "Nessuna mappa recente. Aprine una per iniziare.",
+                                            )
+                                            .color(tokens.text_muted),
+                                        );
+                                    } else {
+                                        for index in 0..self.recent.len() {
+                                            let (title, subtitle, available) = {
+                                                let entry = self
+                                                    .recent
+                                                    .get(index)
+                                                    .expect("index comes from len");
+                                                let parent = entry
+                                                    .path
+                                                    .parent()
+                                                    .map(|parent| {
+                                                        parent.to_string_lossy().into_owned()
+                                                    })
+                                                    .unwrap_or_default();
+                                                (
+                                                    truncate(&entry.title, 42),
+                                                    format!(
+                                                        "{} · {}",
+                                                        truncate(&parent, 44),
+                                                        format_timestamp(
+                                                            now_ms().saturating_sub(entry.opened_at),
+                                                        )
+                                                    ),
+                                                    entry.is_available(),
+                                                )
+                                            };
+                                            egui::Frame::default()
+                                                .fill(tokens.surface)
+                                                .stroke(Stroke::new(1.0, tokens.border))
+                                                .corner_radius(CornerRadius::same(
+                                                    style::RADIUS_PANEL,
+                                                ))
+                                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                                .show(ui, |ui| {
+                                                    // The title fills the row and truncates to
+                                                    // fit; space is reserved so the remove button
+                                                    // is always visible at the right edge.
+                                                    ui.horizontal(|ui| {
+                                                        let color = if available {
+                                                            tokens.text
+                                                        } else {
+                                                            tokens.text_muted
+                                                        };
+                                                        let title_width =
+                                                            (ui.available_width() - 32.0).max(0.0);
+                                                        let open = ui.add(
+                                                            egui::Button::new(
+                                                                RichText::new(title).color(color),
+                                                            )
+                                                            .truncate()
+                                                            .min_size(egui::vec2(
+                                                                title_width,
+                                                                0.0,
+                                                            )),
+                                                        );
+                                                        if open.clicked() {
+                                                            action =
+                                                                Some(LauncherAction::OpenRecent(
+                                                                    index,
+                                                                ));
+                                                        }
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if ui
+                                                                    .button("×")
+                                                                    .on_hover_text(
+                                                                        "Rimuovi dai recenti (il file non viene eliminato)",
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    action = Some(
+                                                                        LauncherAction::RemoveRecent(
+                                                                            index,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                    // Metadata gets its own wrapping line so a
+                                                    // long path never pushes controls off-screen.
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(
+                                                            RichText::new(subtitle)
+                                                                .size(style::FONT_SMALL)
+                                                                .color(tokens.text_muted),
+                                                        );
+                                                        if !available {
+                                                            ui.label(
+                                                                RichText::new("non disponibile")
+                                                                    .size(style::FONT_SMALL)
+                                                                    .color(tokens.warning),
+                                                            );
+                                                        }
+                                                    });
+                                                });
+                                            ui.add_space(style::SPACE_2);
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+
+        match action {
+            Some(LauncherAction::New) => self.new_map(),
+            Some(LauncherAction::Open) => self.pick_file(),
+            Some(LauncherAction::Guide) => self.open_guide(),
+            Some(LauncherAction::Back) => self.screen = Screen::Editor,
+            Some(LauncherAction::OpenRecent(index)) => {
+                if let Some(path) = self.recent.get(index).map(|entry| entry.path.clone()) {
+                    self.load(path);
+                }
+            }
+            Some(LauncherAction::RemoveRecent(index)) => self.remove_recent(index),
+            None => {}
+        }
+    }
+
+    fn remove_recent(&mut self, index: usize) {
+        if self.recent.remove(index) {
+            self.recent.save();
+        }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -1157,6 +1758,31 @@ impl MappamenteApp {
                             {
                                 self.save_as();
                             }
+                            let export = self.toolbar_icon_response(
+                                ui,
+                                Icon::Export,
+                                false,
+                                true,
+                                "Esporta SVG, PDF o JPEG",
+                            );
+                            egui::Popup::menu(&export).show(|ui| {
+                                if ui.button("Esporta SVG…").clicked() {
+                                    self.export_map(ExportFormat::Svg);
+                                    ui.close();
+                                }
+                                if ui
+                                    .button("Esporta PDF…")
+                                    .on_hover_text("Mappe grandi: più pagine A3 a scala leggibile")
+                                    .clicked()
+                                {
+                                    self.export_map(ExportFormat::Pdf);
+                                    ui.close();
+                                }
+                                if ui.button("Esporta JPEG…").clicked() {
+                                    self.export_map(ExportFormat::Jpeg);
+                                    ui.close();
+                                }
+                            });
 
                             ui.separator();
                             if self.toolbar_button(ui, Icon::Undo, false, can_undo, "Undo · Ctrl+Z")
@@ -1189,6 +1815,16 @@ impl MappamenteApp {
                                 }
                                 self.ai_open = !self.ai_open;
                             }
+                            let source_count = self.editor.map().sources.len();
+                            if self.toolbar_button(
+                                ui,
+                                Icon::Sources,
+                                self.sources_open,
+                                true,
+                                &format!("Fonti ({source_count}) · Ctrl+Shift+F"),
+                            ) {
+                                self.sources_open = !self.sources_open;
+                            }
 
                             ui.separator();
                             if !self.ai_open {
@@ -1216,17 +1852,29 @@ impl MappamenteApp {
                             ui.menu_button(
                                 RichText::new("⋯").size(16.0).color(tokens.text_muted),
                                 |ui| {
+                                    if ui.button("Home — mappe recenti").clicked() {
+                                        self.show_launcher();
+                                        ui.close();
+                                    }
                                     if ui.button("Save as…").clicked() {
                                         self.save_as();
+                                        ui.close();
+                                    }
+                                    #[cfg(windows)]
+                                    if ui.button("Associa file .mappa…").clicked() {
+                                        self.associate_mappa_files();
                                         ui.close();
                                     }
                                     ui.separator();
                                     ui.label(
                                         RichText::new("Layout").size(11.0).color(tokens.text_muted),
                                     );
-                                    for kind in
-                                        [LayoutKind::Tree, LayoutKind::Radial, LayoutKind::Logical]
-                                    {
+                                    for kind in [
+                                        LayoutKind::Tree,
+                                        LayoutKind::Radial,
+                                        LayoutKind::Logical,
+                                        LayoutKind::Down,
+                                    ] {
                                         if ui
                                             .selectable_label(self.kind == kind, layout_name(kind))
                                             .clicked()
@@ -1234,6 +1882,10 @@ impl MappamenteApp {
                                             self.set_layout(kind);
                                             ui.close();
                                         }
+                                    }
+                                    if ui.button("Ripristina posizioni automatiche").clicked() {
+                                        self.reset_manual_positions();
+                                        ui.close();
                                     }
                                     ui.separator();
                                     ui.label(
@@ -1273,6 +1925,18 @@ impl MappamenteApp {
         enabled: bool,
         tooltip: &str,
     ) -> bool {
+        let response = self.toolbar_icon_response(ui, icon, selected, enabled, tooltip);
+        enabled && response.clicked()
+    }
+
+    fn toolbar_icon_response(
+        &self,
+        ui: &mut egui::Ui,
+        icon: Icon,
+        selected: bool,
+        enabled: bool,
+        tooltip: &str,
+    ) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(32.0, 30.0), Sense::click());
         let hovered = response.hovered() && enabled;
         let fill = if selected {
@@ -1296,8 +1960,35 @@ impl MappamenteApp {
             self.tokens.text_muted
         };
         icons::draw(ui.painter(), rect.shrink(5.0), icon, color);
-        let response = response.on_hover_text(tooltip);
-        enabled && response.clicked()
+        response.on_hover_text(tooltip)
+    }
+
+    fn export_map(&mut self, format: ExportFormat) {
+        self.commit_editing();
+        let map = self.editor.map();
+        let stem = sanitize_file_name(&map.title);
+        let (label, extension) = match format {
+            ExportFormat::Svg => ("SVG", "svg"),
+            ExportFormat::Pdf => ("PDF", "pdf"),
+            ExportFormat::Jpeg => ("JPEG", "jpg"),
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}.{extension}"))
+            .add_filter(label, &[extension])
+            .save_file()
+        else {
+            return;
+        };
+        let path = ensure_extension(path, extension);
+        let result = match format {
+            ExportFormat::Svg => export::export_svg(map, &path),
+            ExportFormat::Pdf => export::export_pdf(map, &path),
+            ExportFormat::Jpeg => export::export_jpeg(map, &path),
+        };
+        match result {
+            Ok(()) => self.error = None,
+            Err(error) => self.error = Some(format!("Esportazione non riuscita: {error:#}")),
+        }
     }
 
     fn set_layout(&mut self, kind: LayoutKind) {
@@ -1316,8 +2007,26 @@ impl MappamenteApp {
         }
     }
 
+    fn reset_manual_positions(&mut self) {
+        self.commit_editing();
+        if self
+            .apply("reset manual positions", |map| {
+                map.clear_manual_positions();
+                Ok(())
+            })
+            .is_some()
+        {
+            self.fit_pending = true;
+        }
+    }
+
     fn cycle_layout(&mut self) {
-        let order = [LayoutKind::Tree, LayoutKind::Radial, LayoutKind::Logical];
+        let order = [
+            LayoutKind::Tree,
+            LayoutKind::Radial,
+            LayoutKind::Logical,
+            LayoutKind::Down,
+        ];
         let index = order
             .iter()
             .position(|kind| *kind == self.kind)
@@ -2013,10 +2722,19 @@ impl MappamenteApp {
 
 impl eframe::App for MappamenteApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.handle_recovery();
+        // Recovery is deferred until the editor is visible, so a pending
+        // candidate is not lost while the launcher is on screen.
+        if self.screen == Screen::Editor {
+            self.handle_recovery();
+        }
         self.handle_close(ui.ctx());
         self.apply_visuals(ui.ctx());
-        self.handle_keys(ui.ctx());
+        if self.screen == Screen::Launcher {
+            self.handle_launcher_keys(ui.ctx());
+        } else {
+            self.handle_keys(ui.ctx());
+        }
+        // Data safety stays active on both screens: these only touch disk.
         self.autosave();
         self.write_recovery_snapshot();
         self.check_external_changes();
@@ -2031,6 +2749,12 @@ impl eframe::App for MappamenteApp {
         });
         if let Some(path) = dropped {
             self.load(path);
+        }
+
+        if self.screen == Screen::Launcher {
+            self.launcher(ui);
+            self.update_window_title(ui.ctx());
+            return;
         }
 
         if self.ai_open {
@@ -2057,12 +2781,29 @@ impl eframe::App for MappamenteApp {
         }
         self.toolbar(ui);
         self.canvas(ui);
+        self.sources_window(ui.ctx());
         self.update_window_title(ui.ctx());
     }
 }
 
 fn compute_layout(map: &MindMap, kind: LayoutKind) -> Layout {
     Layout::compute_with(map, kind, Metrics::default(), LayoutOptions::default())
+}
+
+/// Width of the centred launcher column. It never exceeds the window width,
+/// which is the invariant that keeps every launcher control reachable.
+fn launcher_column_width(available_width: f32) -> f32 {
+    available_width.clamp(0.0, LAUNCHER_COLUMN_MAX_WIDTH)
+}
+
+/// Window title for the active screen. The dirty marker is kept on the launcher
+/// too: the editor is only hidden, so its unsaved work is still live.
+fn window_title(screen: Screen, label: &str, dirty: bool) -> String {
+    let marker = if dirty { " *" } else { "" };
+    match screen {
+        Screen::Launcher => format!("{APP_NAME}{marker}"),
+        Screen::Editor => format!("{APP_NAME} — {label}{marker}"),
+    }
 }
 
 fn collect_colors(map: &MindMap) -> HashMap<String, Color32> {
@@ -2110,6 +2851,7 @@ fn layout_name(kind: LayoutKind) -> &'static str {
         LayoutKind::Tree => "Tree",
         LayoutKind::Radial => "Radial",
         LayoutKind::Logical => "Logical",
+        LayoutKind::Down => "Top-down",
     }
 }
 
@@ -2120,6 +2862,88 @@ fn truncate(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+fn source_kind(source: &Source) -> &'static str {
+    if source.is_url() {
+        return "URL";
+    }
+    let extension = Path::new(&source.location)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    if extension.eq_ignore_ascii_case("pdf") {
+        "PDF"
+    } else if ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"]
+        .iter()
+        .any(|image| extension.eq_ignore_ascii_case(image))
+    {
+        "IMG"
+    } else if ["doc", "docx", "odt", "rtf", "txt", "md"]
+        .iter()
+        .any(|document| extension.eq_ignore_ascii_case(document))
+    {
+        "DOC"
+    } else {
+        "FILE"
+    }
+}
+
+fn source_title_from_path(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| source_title_from_location(&path.to_string_lossy()))
+}
+
+fn source_title_from_location(location: &str) -> String {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        let rest = location
+            .split_once("://")
+            .map_or(location, |(_, rest)| rest);
+        let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        let host = host.strip_prefix("www.").unwrap_or(host);
+        if !host.is_empty() {
+            return host.to_owned();
+        }
+    }
+    Path::new(location)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| truncate(location, 60))
+}
+
+fn launch_external(target: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("rundll32.exe");
+        command.args(["url.dll,FileProtocolHandler", target]);
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg(target);
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(target);
+        command
+    };
+    command.spawn().map(|_| ())
+}
+
+fn ensure_extension(mut path: PathBuf, extension: &str) -> PathBuf {
+    if !path
+        .extension()
+        .is_some_and(|current| current.to_string_lossy().eq_ignore_ascii_case(extension))
+    {
+        path.set_extension(extension);
+    }
+    path
 }
 
 fn sanitize_file_name(title: &str) -> String {
@@ -2173,6 +2997,12 @@ fn saved_modified_at(path: &std::path::Path) -> anyhow::Result<u64> {
     Ok(io::json::modified_at(path)?)
 }
 
+/// Human-readable age of a recovery snapshot. `recovered_at` is an absolute
+/// Unix timestamp, while `format_timestamp` expects an elapsed duration.
+fn recovery_age(recovered_at: u64) -> String {
+    format_timestamp(now_ms().saturating_sub(recovered_at))
+}
+
 fn format_timestamp(ms: u64) -> String {
     let seconds = ms / 1000;
     let minutes = seconds / 60;
@@ -2190,6 +3020,14 @@ fn format_timestamp(ms: u64) -> String {
     } else {
         "just now".to_owned()
     }
+}
+
+/// A neutral placeholder behind the launcher and after a failed explicit open.
+/// The tutorial map is only created by the launcher's "Guida rapida" action.
+fn blank_map(theme: &str) -> MindMap {
+    let mut map = MindMap::new("Untitled map", "Central idea");
+    map.theme = theme.to_owned();
+    map
 }
 
 fn welcome_map(theme: &str) -> MindMap {
@@ -2407,5 +3245,357 @@ mod tests {
         let short = truncate(&long, 10);
         assert_eq!(short.chars().count(), 10);
         assert!(short.ends_with('…'));
+    }
+
+    #[test]
+    fn launcher_column_never_exceeds_the_window() {
+        assert_eq!(launcher_column_width(1_500.0), LAUNCHER_COLUMN_MAX_WIDTH);
+        assert_eq!(launcher_column_width(480.0), 480.0);
+        assert_eq!(launcher_column_width(200.0), 200.0);
+        assert_eq!(launcher_column_width(0.0), 0.0);
+        assert_eq!(launcher_column_width(-1.0), 0.0);
+    }
+
+    #[test]
+    fn startup_selects_launcher_or_editor_and_reports_bad_paths() {
+        let app = MappamenteApp::new(None, Some("dark".to_owned()));
+        assert_eq!(app.screen, Screen::Launcher);
+        assert!(app.path.is_none());
+        assert!(app.error.is_none());
+        assert!(!app.launcher_can_return);
+
+        // A missing file falls back to the launcher, where the error is shown
+        // prominently; it never opens a blank map or silently ignores the path.
+        let missing = std::env::temp_dir().join(format!(
+            "mappamente-missing-{}-{}.mappa",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        let app = MappamenteApp::new(Some(missing.clone()), Some("dark".to_owned()));
+        assert_eq!(app.screen, Screen::Launcher);
+        assert!(app.path.is_none());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("Could not open"))
+        );
+    }
+
+    #[test]
+    fn missing_file_with_recovery_stays_on_the_editor_screen() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-recovery-screen-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("missing.mappa");
+        let map = MindMap::new("Recover", "Root");
+        mappamente_core::io::recovery::write_recovery(&path, &map).unwrap();
+        assert!(!path.exists());
+
+        let app = MappamenteApp::new(Some(path), Some("dark".to_owned()));
+        assert_eq!(app.screen, Screen::Editor);
+        assert!(app.pending_recovery.is_some());
+        assert!(app.error.is_some());
+
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn showing_launcher_preserves_the_editor_and_its_unsaved_state() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()));
+        app.new_map();
+        assert_eq!(app.screen, Screen::Editor);
+        assert!(app.editor.is_dirty());
+        let before = app.map().clone();
+
+        app.show_launcher();
+        assert_eq!(app.screen, Screen::Launcher);
+        assert!(app.launcher_can_return);
+        assert!(app.editor.is_dirty());
+        assert_eq!(app.map().clone(), before);
+
+        // Esc only switches the screen back; no document state is rebuilt.
+        app.screen = Screen::Editor;
+        assert_eq!(app.map().clone(), before);
+        assert!(app.editor.is_dirty());
+    }
+
+    #[test]
+    fn recovery_snapshot_includes_uncommitted_text() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-recovery-text-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("map.mappa");
+        mappamente_core::io::json::save(&path, &MindMap::new("Map", "Original")).unwrap();
+
+        let mut app = MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()));
+        let root = app.map().root.id.clone();
+        app.apply("commit", |map| {
+            map.set_text(&root, "Committed")?;
+            Ok(())
+        });
+        app.editing = Some(EditingState {
+            id: root.clone(),
+            buffer: "Typed but not committed".to_owned(),
+            is_new: false,
+            focus: false,
+        });
+        app.last_recovery_time_ms = now_ms().saturating_sub(RECOVERY_INTERVAL_MS + 1_000);
+        app.write_recovery_snapshot();
+
+        let candidate = mappamente_core::io::recovery::read_recovery(&path)
+            .unwrap()
+            .expect("recovery snapshot should exist");
+        assert_eq!(candidate.map.root.text, "Typed but not committed");
+        // The live editor still holds the committed version, and disk is older.
+        assert_eq!(app.map().root.text, "Committed");
+        assert_eq!(
+            mappamente_core::io::json::load(&path).unwrap().root.text,
+            "Original"
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn ai_delete_keeps_links_valid_and_undo_redo_works() {
+        use mappamente_ai::MapAction;
+        use mappamente_core::model::Link;
+
+        let mut map = MindMap::new("AI", "Root");
+        let root = map.root.id.clone();
+        let child = map.add_child(&root, "Child").unwrap();
+        map.links.push(Link {
+            from: child.clone(),
+            to: root,
+            label: None,
+        });
+        let mut editor = Editor::new(map);
+
+        let plan = [MapAction::DeleteNode {
+            node_id: child.clone(),
+        }];
+        editor
+            .apply("AI delete", |draft| apply_actions(draft, &plan))
+            .unwrap();
+        assert!(editor.map().validate().is_ok());
+        assert!(editor.map().links.is_empty());
+
+        editor.undo();
+        assert!(editor.map().find(&child).is_some());
+        assert_eq!(editor.map().links.len(), 1);
+        editor.redo();
+        assert!(editor.map().find(&child).is_none());
+        assert!(editor.map().links.is_empty());
+
+        let before = editor.map().clone();
+        let invalid = [MapAction::DeleteNode {
+            node_id: "missing-node".to_owned(),
+        }];
+        assert!(
+            editor
+                .apply("invalid AI plan", |draft| apply_actions(draft, &invalid))
+                .is_err()
+        );
+        assert_eq!(editor.map(), &before);
+        assert!(editor.can_undo());
+    }
+
+    #[test]
+    fn failed_save_keeps_path_and_recents_then_valid_save_works() {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                if let Some(value) = self.0.take() {
+                    unsafe { std::env::set_var("APPDATA", value) };
+                }
+            }
+        }
+        let _env = EnvGuard(std::env::var_os("APPDATA"));
+        unsafe { std::env::remove_var("APPDATA") };
+
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-save-failure-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let a = directory.join("A.mappa");
+        let b = directory.join("B.mappa");
+        mappamente_core::io::json::save(&a, &MindMap::new("Map", "Original")).unwrap();
+
+        // A directory with a .mappa name makes the atomic rename fail while
+        // still passing the extension check, like a read-only destination.
+        let blocked = directory.join("blocked.mappa");
+        std::fs::create_dir_all(&blocked).unwrap();
+
+        let mut app = MappamenteApp::new(Some(a.clone()), Some("dark".to_owned()));
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| {
+            map.set_text(&root, "Changed")?;
+            Ok(())
+        });
+
+        app.save_current_path(blocked.clone(), false);
+        assert!(app.error.is_some());
+        assert_eq!(app.path.as_deref(), Some(a.as_path()));
+        assert!(app.editor.is_dirty());
+        assert_eq!(app.recent.get(0).unwrap().path, a);
+        assert_eq!(
+            mappamente_core::io::json::load(&a).unwrap().root.text,
+            "Original"
+        );
+
+        // A valid save afterwards must work and update the current path.
+        app.save_to(b.clone());
+        assert_eq!(app.path.as_deref(), Some(b.as_path()));
+        assert!(!app.editor.is_dirty());
+        assert_eq!(app.recent.get(0).unwrap().path, b);
+        assert_eq!(
+            mappamente_core::io::json::load(&b).unwrap().root.text,
+            "Changed"
+        );
+        assert_eq!(
+            mappamente_core::io::json::load(&a).unwrap().root.text,
+            "Original"
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn save_as_overwrite_error_keeps_document_state() {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                if let Some(value) = self.0.take() {
+                    unsafe { std::env::set_var("APPDATA", value) };
+                }
+            }
+        }
+        let _env = EnvGuard(std::env::var_os("APPDATA"));
+        unsafe { std::env::remove_var("APPDATA") };
+
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-save-overwrite-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let a = directory.join("A.mappa");
+        // An existing directory with a .mappa name makes the compare-and-save
+        // read fail before any write is attempted.
+        let occupied = directory.join("occupied.mappa");
+        std::fs::create_dir_all(&occupied).unwrap();
+        mappamente_core::io::json::save(&a, &MindMap::new("Map", "Original")).unwrap();
+
+        let mut app = MappamenteApp::new(Some(a.clone()), Some("dark".to_owned()));
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| {
+            map.set_text(&root, "Changed")?;
+            Ok(())
+        });
+
+        app.save_to(occupied.clone());
+        assert!(app.error.is_some());
+        assert_eq!(app.path.as_deref(), Some(a.as_path()));
+        assert!(app.editor.is_dirty());
+        assert_eq!(app.recent.get(0).unwrap().path, a);
+        assert_eq!(
+            mappamente_core::io::json::load(&a).unwrap().root.text,
+            "Original"
+        );
+
+        let valid = directory.join("valid.mappa");
+        app.save_to(valid.clone());
+        assert_eq!(app.path.as_deref(), Some(valid.as_path()));
+        assert!(!app.editor.is_dirty());
+        assert_eq!(app.recent.get(0).unwrap().path, valid);
+        assert_eq!(
+            mappamente_core::io::json::load(&valid).unwrap().root.text,
+            "Changed"
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn autosave_writes_content_while_launcher_is_visible() {
+        // Autosave runs before the screen branch in App::ui, so switching to the
+        // launcher must not suspend it. Verify the bytes on disk change.
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                if let Some(value) = self.0.take() {
+                    unsafe { std::env::set_var("APPDATA", value) };
+                }
+            }
+        }
+        let _env = EnvGuard(std::env::var_os("APPDATA"));
+        // No config dir means RecentDocs::save is a no-op: the test touches no
+        // user configuration.
+        unsafe { std::env::remove_var("APPDATA") };
+
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-autosave-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("map.mappa");
+        mappamente_core::io::json::save(&path, &MindMap::new("Autosave", "Original")).unwrap();
+
+        let mut app = MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()));
+        let root = app.map().root.id.clone();
+        app.apply("autosave test", |map| {
+            map.set_text(&root, "Autosaved")?;
+            Ok(())
+        });
+        app.screen = Screen::Launcher;
+        app.last_edit_time_ms = now_ms().saturating_sub(AUTOSAVE_DELAY_MS + 1_000);
+        app.last_autosave_time_ms = now_ms().saturating_sub(AUTOSAVE_INTERVAL_MS + 1_000);
+        app.autosave();
+
+        let on_disk = mappamente_core::io::json::load(&path).unwrap();
+        assert_eq!(on_disk.root.text, "Autosaved");
+        assert!(!app.editor.is_dirty());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn recovery_age_is_relative_to_now() {
+        let age = recovery_age(now_ms() - 3_600_000);
+        assert!(age.contains("hour"), "unexpected age: {age}");
+        assert!(
+            !age.contains("day"),
+            "epoch timestamp treated as a duration: {age}"
+        );
+        assert_eq!(format_timestamp(0), "just now");
+    }
+
+    #[test]
+    fn title_keeps_the_dirty_marker_on_both_screens() {
+        assert_eq!(
+            window_title(Screen::Launcher, "map.mappa", false),
+            "Mappamente"
+        );
+        assert_eq!(
+            window_title(Screen::Launcher, "map.mappa", true),
+            "Mappamente *"
+        );
+        assert_eq!(
+            window_title(Screen::Editor, "map.mappa", false),
+            "Mappamente — map.mappa"
+        );
+        assert_eq!(
+            window_title(Screen::Editor, "map.mappa", true),
+            "Mappamente — map.mappa *"
+        );
+        assert_eq!(
+            window_title(Screen::Editor, "Untitled map", true),
+            "Mappamente — Untitled map *"
+        );
     }
 }

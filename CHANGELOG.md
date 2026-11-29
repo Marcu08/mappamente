@@ -2,6 +2,85 @@
 
 All notable changes to Mappamente are documented here.
 
+## [0.3.0] - 2026-11-29
+
+### Added
+
+- **Home launcher**: a first-run Home screen with *Nuova mappa*, *Apri mappa*,
+  *Guida rapida* and a **Recenti** section. The editor stays in memory while the
+  Home is visible, so unsaved work is never discarded; Esc returns to the editor.
+- **Recent documents**: up to 12 paths in `recent.json` in the user config
+  directory, deduplicated and newest-first. Removed or moved files stay as
+  *non disponibile* and can be removed without deleting the document.
+- AI panel: **Carica modelli** fetches the model list from the selected provider
+  with the current API key and shows it in a dropdown, with display names when
+  the provider reports them. The model field still accepts a manual id.
+- AI provider clients: `ProviderClient::models` and `models_endpoint` for
+  OpenAI-compatible and Anthropic providers, plus tests for auth headers and
+  response parsing.
+- Map sources: attach PDFs, images, documents or URLs (title + location) from
+  the **Fonti** window (Ctrl+Shift+F), open them with the system default app and
+  remove them. Sources are stored in `.mappa` as references; files are never
+  copied or uploaded.
+- Windows: the GUI refreshes the per-user `.mappa` file association on startup
+  (`HKCU\Software\Classes`, no admin rights), pointing it at the executable that
+  was launched. Double-clicking a saved map now opens Mappamente; the **⋯** menu
+  also exposes **Associa file .mappa…**. The console binary also accepts a bare
+  file path so the association works whichever binary was launched.
+- Layout: new **down** mode (`LayoutKind::Down`) arranges the tree from top to
+  bottom. It is available in the toolbar layout cycle, the view menu, the CLI
+  (`--layout down`) and the MCP/AI layout arguments.
+- Export: toolbar export icon with **SVG**, **PDF** and **JPEG** output. PDF keeps
+  selectable text; large maps are tiled on A3 landscape pages (at most 32). JPEG
+  is rendered at 2×. All three formats share the core layout and palettes.
+
+### Changed
+
+- Home is responsive: a centred column, wrapping action buttons and vertical
+  scrolling; recent entries use a card with the title and a separate metadata
+  line. Window titles keep the dirty asterisk while the Home is visible.
+- The AI prompt now sends map data as delimited untrusted user data, separate
+  from the system instructions, and includes cross-links and source metadata.
+  The context limit now measures the complete prompt instead of the outline only.
+- Layout changes clear manual position overrides, with a view-menu action to
+  restore automatic positions without changing the layout.
+- Documentation and architecture notes were updated for recent documents and
+  the export/watcher/association modules.
+- **Compatibility note:** `.mappa` remains schema version 1 and 0.2.0 documents
+  still load. Opening a 0.3.0 document that uses the new `down` layout in an
+  older 0.2.0 build may fail or lose that property; downgrade only after
+  switching such documents back to a pre-0.3.0 layout.
+
+### Fixed
+
+- Recovery messages showed an absolute Unix timestamp as an age ("20783 days
+  ago"); now report the correct relative time. Recovery is also offered when the
+  saved file is missing, and snapshots include text typed but not yet committed.
+- Removing a node with cross-links left dangling links and made the document
+  impossible to save; links in the removed subtree are now purged.
+- Autosave on Home continues independently of editor visibility, records failed
+  attempts to avoid retrying every frame, and no longer loses the dirty marker.
+- Save As updates the current path and recent list only after a successful save;
+  failed writes leave the document, path and recent list unchanged.
+- AI plans are parsed from the first complete JSON value; trailing prose, a
+  duplicated closing brace or a second JSON object no longer fail parsing.
+- Extreme maps no longer bypass the 32-page PDF limit or the 16,384 px JPEG side
+  limit. The Windows file association works with both the desktop and CLI binary.
+
+### Security
+
+- Map text, titles, notes and source metadata are escaped so they cannot break
+  out of the `<untrusted_map_data>` block or act as system instructions; links are
+  included in the bounded context.
+- AI plans are limited to 100 actions, 2,000 created nodes, 8 delete actions and
+  at most 10% of the map (64 nodes) removed per turn; budgets are checked before
+  any mutation and failures roll back the whole plan.
+- MCP mutations re-check symlinks under the advisory lock and enforce the 5 MiB
+  file-size limit; the TOCTOU race in path resolution was removed without
+  weakening symlink confinement.
+- Atomic saves, advisory locks and compare-and-save remain the only write paths
+  for `.mappa` documents, including Save As and autosave on the Home screen.
+
 ## [0.2.0] - 2026-11-25
 
 ### Added
@@ -126,5 +205,6 @@ First public version.
 - Windows binaries are the only pre-built release artifacts; other platforms
   build from source.
 
+[0.3.0]: https://github.com/Marcu08/mappamente/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Marcu08/mappamente/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Marcu08/mappamente/releases/tag/v0.1.0

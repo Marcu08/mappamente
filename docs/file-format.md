@@ -32,7 +32,13 @@ field order, so diffs stay readable.
         "children": []
       }
     ]
-  }
+  },
+  "sources": [
+    {
+      "title": "Reference paper",
+      "location": "https://example.com/paper.pdf"
+    }
+  ]
 }
 ```
 
@@ -44,11 +50,12 @@ field order, so diffs stay readable.
 | `id` | string | yes | Document id, e.g. `m_pd289a2w`. |
 | `title` | string | yes | Human-readable document title. May be empty. |
 | `theme` | string | no | Theme name: `dark` (default), `light`, `paper`, `ocean`. |
-| `layout` | string | no | `tree`, `radial` (default) or `logical`. |
+| `layout` | string | no | `tree`, `radial` (default), `logical` or `down` (top-down). |
 | `created_at` | integer | yes | Unix timestamp in milliseconds. |
 | `modified_at` | integer | yes | Unix timestamp in milliseconds. |
 | `root` | object | yes | Root node. Every map has exactly one root. |
 | `links` | array | no | Reserved for cross-branch links. Omitted when empty. |
+| `sources` | array | no | Attached references (URLs or local files). Omitted when empty. |
 
 ## Node fields
 
@@ -61,6 +68,19 @@ field order, so diffs stay readable.
 | `collapsed` | boolean | no | Hides the children in the editor. Default `false`. |
 | `pos` | array | no | Manual `[x, y]` top-left position. Omitted when automatic. |
 | `children` | array | yes | Child nodes, in display order. May be empty. |
+
+### Sources
+
+`sources` is an optional list of references attached to the whole map:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `title` | string | Display label, 1–500 characters. |
+| `location` | string | `http(s)://…` URL or a local file path, up to 4,096 characters. |
+
+At most 200 sources are accepted. Files are never embedded in the document, so
+moving or deleting the original file only breaks the **Apri** action; the
+reference itself remains valid. Locations are unique (case-insensitive).
 
 ### IDs
 
@@ -82,9 +102,11 @@ that every implementation renders the same value.
 - A non-null `pos` is an **absolute top-left coordinate** in canvas space (y
   grows downwards). Moving a node also translates its whole subtree, so a
   branch keeps its internal shape.
-- Switching layout algorithms recomputes automatic positions but keeps manual
-  overrides. This makes it possible to lay out a branch by hand without losing
-  it on the next automatic pass.
+- Switching layout algorithms clears manual position overrides and recomputes
+  the whole tree, so a branch dragged in the previous layout snaps into the new
+  one. The **⋯ → Ripristina posizioni automatiche** action clears overrides
+  without changing the algorithm. The available layouts are `tree` (bilateral),
+  `radial`, `logical` (left-to-right) and `down` (top-to-bottom tree).
 
 ### Collapsed branches
 

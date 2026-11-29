@@ -8,7 +8,8 @@
 //!
 //! - [`LayoutKind::Tree`] — bilateral mind map (branches alternate left/right);
 //! - [`LayoutKind::Radial`] — branches spread around a full circle;
-//! - [`LayoutKind::Logical`] — all branches grow to the right.
+//! - [`LayoutKind::Logical`] — all branches grow to the right;
+//! - [`LayoutKind::Down`] — top-down tree (all branches grow downwards).
 //!
 //! Manual positions are stored as absolute top-left coordinates and translate
 //! the whole subtree below the node, so dragging a branch keeps its shape.
@@ -121,11 +122,13 @@ impl Layout {
     ) -> Self {
         let mut root = MirrorNode::build(&map.root, &metrics);
         compute_heights(&mut root, options.vertical_gap);
+        compute_widths(&mut root, options.vertical_gap * 2.0);
 
         let mut nodes = match kind {
             LayoutKind::Tree => tree_nodes(&root, &options),
             LayoutKind::Radial => radial_nodes(&root, &options),
             LayoutKind::Logical => logical_nodes(&root, &options),
+            LayoutKind::Down => down_nodes(&root, &options),
         };
         apply_manual_positions(map, &mut nodes);
 
@@ -166,6 +169,8 @@ struct MirrorNode {
     collapsed: bool,
     /// Height of the whole subtree box, filled by [`compute_heights`].
     height: f32,
+    /// Width of the whole subtree box, filled by [`compute_widths`].
+    width: f32,
 }
 
 impl MirrorNode {
@@ -187,6 +192,7 @@ impl MirrorNode {
             children,
             collapsed: node.collapsed,
             height: size.h,
+            width: size.w,
         }
     }
 }
@@ -298,6 +304,27 @@ fn child_total(node: &MirrorNode, gap: f32) -> f32 {
         return 0.0;
     }
     node.children.iter().map(|child| child.height).sum::<f32>() + gap * (count - 1) as f32
+}
+
+fn compute_widths(node: &mut MirrorNode, gap: f32) {
+    let count = node.children.len();
+    let mut total = 0.0_f32;
+    for (index, child) in node.children.iter_mut().enumerate() {
+        compute_widths(child, gap);
+        total += child.width;
+        if index + 1 < count {
+            total += gap;
+        }
+    }
+    node.width = node.size.w.max(total);
+}
+
+fn child_total_width(node: &MirrorNode, gap: f32) -> f32 {
+    let count = node.children.len();
+    if count == 0 {
+        return 0.0;
+    }
+    node.children.iter().map(|child| child.width).sum::<f32>() + gap * (count - 1) as f32
 }
 
 fn count_visible(node: &MirrorNode) -> usize {
@@ -414,6 +441,80 @@ fn place_branch(
             place_branch(child, level + 1, cursor, placement, Some(&node.id), out);
             cursor += child.height + placement.sibling_gap;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-down tree
+// ---------------------------------------------------------------------------
+
+fn down_nodes(root: &MirrorNode, options: &LayoutOptions) -> Vec<LayoutNode> {
+    let sibling_gap = options.vertical_gap * 2.0;
+    let placement = DownPlacement {
+        level_gap: options.horizontal_gap,
+        sibling_gap,
+    };
+    let mut out = Vec::with_capacity(count_visible(root));
+    out.push(layout_node(
+        root,
+        0,
+        Rect::new(-root.size.w / 2.0, 0.0, root.size.w, root.size.h),
+        None,
+        Side::Center,
+    ));
+
+    if !root.children.is_empty() {
+        let total = child_total_width(root, sibling_gap);
+        let mut left = -total / 2.0;
+        let top = root.size.h + placement.level_gap;
+        for child in &root.children {
+            place_down(child, 1, left, top, &placement, Some(&root.id), &mut out);
+            left += child.width + sibling_gap;
+        }
+    }
+    out
+}
+
+struct DownPlacement {
+    level_gap: f32,
+    sibling_gap: f32,
+}
+
+fn place_down(
+    node: &MirrorNode,
+    depth: usize,
+    left: f32,
+    top: f32,
+    placement: &DownPlacement,
+    parent: Option<&NodeId>,
+    out: &mut Vec<LayoutNode>,
+) {
+    let x = left + (node.width - node.size.w) / 2.0;
+    out.push(layout_node(
+        node,
+        depth,
+        Rect::new(x, top, node.size.w, node.size.h),
+        parent,
+        Side::Center,
+    ));
+
+    if node.children.is_empty() {
+        return;
+    }
+    let total = child_total_width(node, placement.sibling_gap);
+    let mut cursor = left + (node.width - total) / 2.0;
+    let child_top = top + node.size.h + placement.level_gap;
+    for child in &node.children {
+        place_down(
+            child,
+            depth + 1,
+            cursor,
+            child_top,
+            placement,
+            Some(&node.id),
+            out,
+        );
+        cursor += child.width + placement.sibling_gap;
     }
 }
 
@@ -745,7 +846,12 @@ mod tests {
 
     #[test]
     fn layouts_do_not_overlap() {
-        for kind in [LayoutKind::Tree, LayoutKind::Radial, LayoutKind::Logical] {
+        for kind in [
+            LayoutKind::Tree,
+            LayoutKind::Radial,
+            LayoutKind::Logical,
+            LayoutKind::Down,
+        ] {
             let map = sample(kind);
             let layout = compute(&map);
             assert_eq!(layout.len(), map.node_count());
@@ -763,7 +869,12 @@ mod tests {
 
     #[test]
     fn bounds_contain_all_nodes() {
-        for kind in [LayoutKind::Tree, LayoutKind::Radial, LayoutKind::Logical] {
+        for kind in [
+            LayoutKind::Tree,
+            LayoutKind::Radial,
+            LayoutKind::Logical,
+            LayoutKind::Down,
+        ] {
             let map = sample(kind);
             let layout = compute(&map);
             for node in &layout.nodes {
@@ -826,6 +937,35 @@ mod tests {
     }
 
     #[test]
+    fn down_children_are_below_their_parents() {
+        let map = sample(LayoutKind::Down);
+        let layout = compute(&map);
+        let root = layout.get(&map.root.id).unwrap();
+        for node in &layout.nodes {
+            if let Some(parent_id) = &node.parent {
+                let parent = layout.get(parent_id).unwrap();
+                assert!(
+                    node.rect.y >= parent.rect.bottom(),
+                    "child {} must be below parent {}",
+                    node.id,
+                    parent.id
+                );
+            }
+        }
+        let first_level: Vec<_> = layout.nodes.iter().filter(|node| node.depth == 1).collect();
+        assert!(first_level.len() > 1);
+        let left = first_level
+            .iter()
+            .filter(|node| node.rect.center().x < root.rect.center().x)
+            .count();
+        let right = first_level
+            .iter()
+            .filter(|node| node.rect.center().x > root.rect.center().x)
+            .count();
+        assert!(left > 0 && right > 0, "children should spread horizontally");
+    }
+
+    #[test]
     fn tree_has_branches_on_both_sides() {
         let map = sample(LayoutKind::Tree);
         let layout = compute(&map);
@@ -846,7 +986,12 @@ mod tests {
 
     #[test]
     fn layout_depths_match_the_document() {
-        for kind in [LayoutKind::Tree, LayoutKind::Radial, LayoutKind::Logical] {
+        for kind in [
+            LayoutKind::Tree,
+            LayoutKind::Radial,
+            LayoutKind::Logical,
+            LayoutKind::Down,
+        ] {
             let map = sample(kind);
             let layout = compute(&map);
             for node in &layout.nodes {

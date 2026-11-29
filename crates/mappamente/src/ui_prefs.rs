@@ -91,11 +91,11 @@ impl UiPrefs {
     }
 }
 
-fn config_path() -> Option<PathBuf> {
+/// Platform config directory shared by the small local UI files.
+pub(crate) fn config_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("APPDATA")
-            .map(|base| PathBuf::from(base).join("mappamente").join("ui.conf"))
+        std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join("mappamente"))
     }
     #[cfg(target_os = "macos")]
     {
@@ -104,7 +104,6 @@ fn config_path() -> Option<PathBuf> {
                 .join("Library")
                 .join("Application Support")
                 .join("mappamente")
-                .join("ui.conf")
         })
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -112,8 +111,12 @@ fn config_path() -> Option<PathBuf> {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|base| PathBuf::from(base).join(".config")))
-            .map(|base| base.join("mappamente").join("ui.conf"))
+            .map(|base| base.join("mappamente"))
     }
+}
+
+fn config_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("ui.conf"))
 }
 
 #[cfg(test)]

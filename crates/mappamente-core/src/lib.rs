@@ -25,5 +25,8 @@ pub use error::{Error, Result};
 pub use geom::{Point, Rect, Size};
 pub use history::Editor;
 pub use layout::{Layout, LayoutNode, LayoutOptions, Metrics, Side};
-pub use model::{FILE_EXTENSION, FILE_VERSION, LayoutKind, Link, MindMap, Node, NodeId};
+pub use model::{
+    FILE_EXTENSION, FILE_VERSION, LayoutKind, Link, MAX_SOURCE_LOCATION_CHARS,
+    MAX_SOURCE_TITLE_CHARS, MAX_SOURCES, MindMap, Node, NodeId, Source,
+};
 pub use theme::Palette;

@@ -91,7 +91,7 @@ impl MappamenteServer {
     }
 
     #[tool(
-        description = "Create a new map in the server directory. `map` is a simple file name and may omit the extension (defaults to .mappa). Existing files are never overwritten. Optional layout: radial, logical or tree."
+        description = "Create a new map in the server directory. `map` is a simple file name and may omit the extension (defaults to .mappa). Existing files are never overwritten. Optional layout: radial, logical, tree or down."
     )]
     fn create_map(
         &self,
@@ -201,7 +201,7 @@ impl MappamenteServer {
     }
 
     #[tool(
-        description = "Set the map layout to radial, logical or tree (bilateral). Pass expected_modified_at to reject concurrent edits."
+        description = "Set the map layout to radial, logical, tree (bilateral) or down (top-down). Pass expected_modified_at to reject concurrent edits."
     )]
     fn set_layout(
         &self,
@@ -274,7 +274,7 @@ struct CreateMapParams {
     /// Text of the root node.
     #[serde(default = "default_root")]
     root: String,
-    /// Optional layout: radial, logical or tree.
+    /// Optional layout: radial, logical, tree or down.
     #[serde(default)]
     layout: Option<String>,
 }
@@ -365,7 +365,7 @@ struct DeleteNodeParams {
 struct SetLayoutParams {
     /// Map file name.
     map: String,
-    /// Layout name: radial, logical or tree.
+    /// Layout name: radial, logical, tree or down.
     layout: String,
     /// Value of modified_at from the latest read, for optimistic concurrency.
     #[serde(default)]
@@ -446,5 +446,6 @@ fn layout_name(layout: LayoutKind) -> &'static str {
         LayoutKind::Tree => "tree",
         LayoutKind::Radial => "radial",
         LayoutKind::Logical => "logical",
+        LayoutKind::Down => "down",
     }
 }

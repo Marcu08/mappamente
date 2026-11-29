@@ -22,7 +22,7 @@ Windows; use `mappamente-desktop.exe` for a clean launch).
 
 ```
 mappamente new <PATH> [--title <TITLE>] [--root <TEXT>]
-                 [--layout tree|radial|logical] [--force]
+                 [--layout tree|radial|logical|down] [--force]
 ```
 
 Creates a native map with one root node. `.mappa` is appended when the path has

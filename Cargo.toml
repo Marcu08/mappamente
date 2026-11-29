@@ -8,11 +8,11 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Mappamente contributors"]
-description = "Mappamente — a lightweight, open-source mind map editor"
+description = "Mappamente - a lightweight, open-source mind map editor"
 repository = "https://github.com/Marcu08/mappamente"
 homepage = "https://github.com/Marcu08/mappamente"
 
@@ -37,3 +37,11 @@ unicode-width = "0.2.3"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# The full image/PDF pipeline makes debug information very large on Windows;
+# line tables keep binaries under the MSVC PDB limit while staying debuggable.
+[profile.dev]
+debug = 1
+
+[profile.test]
+debug = 1

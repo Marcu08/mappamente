@@ -18,6 +18,10 @@ use mappamente_core::{LayoutKind, MindMap};
                   With no subcommand, opens the editor window."
 )]
 struct Cli {
+    /// Map to open when no subcommand is given. Windows file associations pass
+    /// the path as a bare argument, so the console binary must accept it too.
+    file: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -113,6 +117,7 @@ enum LayoutArg {
     Tree,
     Radial,
     Logical,
+    Down,
 }
 
 impl From<LayoutArg> for LayoutKind {
@@ -121,6 +126,7 @@ impl From<LayoutArg> for LayoutKind {
             LayoutArg::Tree => Self::Tree,
             LayoutArg::Radial => Self::Radial,
             LayoutArg::Logical => Self::Logical,
+            LayoutArg::Down => Self::Down,
         }
     }
 }
@@ -129,7 +135,7 @@ impl From<LayoutArg> for LayoutKind {
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        None => crate::gui::run(None),
+        None => crate::gui::run(cli.file),
         Some(Command::Gui(args)) => crate::gui::run(args.file),
         Some(Command::New(args)) => new_map(args),
         Some(Command::Convert(args)) => convert(args),
@@ -267,9 +273,21 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_file_argument_opens_the_editor() {
+        let cli = Cli::parse_from(["mappamente", "demo.mappa"]);
+        assert_eq!(cli.file, Some(PathBuf::from("demo.mappa")));
+        assert!(cli.command.is_none());
+
+        let cli = Cli::parse_from(["mappamente", "gui", "demo.mappa"]);
+        assert!(cli.file.is_none());
+        assert!(matches!(cli.command, Some(Command::Gui(_))));
+    }
+
+    #[test]
     fn layout_argument_converts() {
         assert_eq!(LayoutKind::from(LayoutArg::Tree), LayoutKind::Tree);
         assert_eq!(LayoutKind::from(LayoutArg::Radial), LayoutKind::Radial);
         assert_eq!(LayoutKind::from(LayoutArg::Logical), LayoutKind::Logical);
+        assert_eq!(LayoutKind::from(LayoutArg::Down), LayoutKind::Down);
     }
 }

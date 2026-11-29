@@ -46,8 +46,14 @@ fn mock_server(
         }
 
         let mut body = vec![0u8; content_length];
-        reader.read_exact(&mut body).unwrap();
-        let body: Value = serde_json::from_slice(&body).unwrap();
+        if !body.is_empty() {
+            reader.read_exact(&mut body).unwrap();
+        }
+        let body: Value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
 
         let response = response_body.to_string();
         write!(
@@ -156,6 +162,29 @@ fn http_errors_are_reported_with_the_provider_message() {
     assert!(error.to_string().contains("401"));
     assert!(error.to_string().contains("bad key"));
     let capture = server.join().unwrap();
+    assert!(capture.headers.contains("authorization: bearer test-key"));
+}
+
+#[test]
+fn fetches_the_model_list_with_the_key() {
+    let (base, server) = mock_server(
+        "200 OK",
+        json!({"data":[{"id":"m2","name":"Model 2"},{"id":"m1"}]}),
+    );
+    let client = ProviderClient::new().unwrap();
+    let models = client
+        .models(&settings(base + "/v1", Protocol::OpenAiCompatible))
+        .unwrap();
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, ["m1", "m2"]);
+
+    let capture = server.join().unwrap();
+    assert!(
+        capture.request_line.starts_with("GET "),
+        "{}",
+        capture.request_line
+    );
+    assert!(capture.request_line.contains("/v1/models"));
     assert!(capture.headers.contains("authorization: bearer test-key"));
 }
 

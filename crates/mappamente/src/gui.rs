@@ -4971,7 +4971,11 @@ mod tests {
         io::json::save(&path, &saved).unwrap();
         let saved_revision = io::json::modified_at(&path).unwrap();
 
-        let recovered = MindMap::new("Recovered", "From snapshot");
+        let mut recovered = MindMap::new("Recovered", "From snapshot");
+        // The saved map and this snapshot can be created in the same
+        // filesystem-clock tick on fast CI runners. Make the recovery revision
+        // strictly newer without relying on a sleep.
+        recovered.touch();
         io::recovery::write_recovery(&path, &recovered).unwrap();
 
         let app = MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());

@@ -16,11 +16,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{AiError, Result as AiResult};
 
-/// Maximum label/note length, matching the MCP limits.
-pub const MAX_TEXT_CHARS: usize = 10_000;
+/// Maximum label/note length, shared with the core and the MCP server.
+pub const MAX_TEXT_CHARS: usize = mappamente_core::model::MAX_TEXT_CHARS;
 
-/// Maximum Markdown outline length accepted by an action.
-pub const MAX_MARKDOWN_CHARS: usize = 100_000;
+/// Maximum Markdown outline length, shared with the core and the MCP server.
+pub const MAX_MARKDOWN_CHARS: usize = mappamente_core::model::MAX_MARKDOWN_CHARS;
 
 /// Defensive budget for one assistant turn. Without it a malformed or hostile
 /// response could create thousands of nodes or delete most of the map in a
@@ -138,7 +138,7 @@ pub enum MapAction {
 }
 
 /// A node in an [`MapAction::AddTree`] action.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ActionNode {
     /// Label.
     pub text: String,
@@ -154,6 +154,67 @@ pub struct ActionNode {
     /// Child nodes, in display order.
     #[serde(default)]
     pub children: Vec<ActionNode>,
+}
+
+impl Clone for ActionNode {
+    fn clone(&self) -> Self {
+        // Post-order with an explicit stack; deep action trees must not use
+        // the native call stack.
+        enum Task<'a> {
+            Enter(&'a ActionNode),
+            Exit(&'a ActionNode, usize),
+        }
+        let mut stack = vec![Task::Enter(self)];
+        let mut done: Vec<ActionNode> = Vec::new();
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Enter(node) => {
+                    stack.push(Task::Exit(node, node.children.len()));
+                    for child in node.children.iter().rev() {
+                        stack.push(Task::Enter(child));
+                    }
+                }
+                Task::Exit(node, child_count) => {
+                    let children = done.split_off(done.len() - child_count);
+                    done.push(ActionNode {
+                        text: node.text.clone(),
+                        note: node.note.clone(),
+                        color: node.color.clone(),
+                        collapsed: node.collapsed,
+                        children,
+                    });
+                }
+            }
+        }
+        done.pop().expect("the root is always visited")
+    }
+}
+
+impl PartialEq for ActionNode {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((left, right)) = stack.pop() {
+            if left.text != right.text
+                || left.note != right.note
+                || left.color != right.color
+                || left.collapsed != right.collapsed
+                || left.children.len() != right.children.len()
+            {
+                return false;
+            }
+            stack.extend(left.children.iter().zip(right.children.iter()));
+        }
+        true
+    }
+}
+
+impl Drop for ActionNode {
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.extend(std::mem::take(&mut node.children));
+        }
+    }
 }
 
 /// One assistant turn: a reply for the user and optional map edits.
@@ -174,6 +235,266 @@ pub struct ApplySummary {
     pub applied: usize,
     /// Ids created, changed or removed, in execution order.
     pub node_ids: Vec<String>,
+}
+
+/// One concrete change shown in an AI preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewChange {
+    /// A new node and its parent.
+    Added {
+        id: String,
+        text: String,
+        parent: String,
+    },
+    /// A field of an existing node.
+    Updated {
+        id: String,
+        field: String,
+        before: String,
+        after: String,
+    },
+    /// A node moved to another parent or position.
+    Moved {
+        id: String,
+        from_parent: String,
+        from_index: usize,
+        to_parent: String,
+        to_index: usize,
+    },
+    /// A node and its subtree removed.
+    Deleted {
+        id: String,
+        text: String,
+        parent: String,
+    },
+    /// A document-wide property: title, theme, layout, links or sources.
+    Global {
+        field: String,
+        before: String,
+        after: String,
+    },
+}
+
+impl PreviewChange {
+    /// Stable ordering key for the preview list.
+    #[must_use]
+    fn sort_key(&self) -> (u8, &str, u8) {
+        match self {
+            Self::Added { id, .. } => (0, id, 0),
+            Self::Updated { id, field, .. } => (1, id, field_rank(field)),
+            Self::Moved { id, .. } => (2, id, 0),
+            Self::Deleted { id, .. } => (3, id, 0),
+            Self::Global { field, .. } => (4, field, 0),
+        }
+    }
+}
+
+/// Stable field order when one node changes more than one property.
+fn field_rank(field: &str) -> u8 {
+    match field {
+        "text" => 0,
+        "note" => 1,
+        "color" => 2,
+        "collapsed" => 3,
+        _ => 4,
+    }
+}
+
+/// Result of simulating a plan on a copy of the document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanPreview {
+    /// Assistant reply to show with the preview.
+    pub reply: String,
+    /// The plan that produced this preview.
+    pub plan: Plan,
+    /// Structured changes, in a stable order.
+    pub changes: Vec<PreviewChange>,
+    /// Snapshot of the source document used to reject stale confirmations.
+    /// For document modes this is the live document at response time, even
+    /// though `result` was generated from a separate blank template.
+    pub expected: MindMap,
+    /// The complete document produced by applying the plan to the request base.
+    ///
+    /// New-document previews use this directly; incremental edits still apply
+    /// the action list so they participate in the editor's undo history.
+    pub result: MindMap,
+}
+
+impl PlanPreview {
+    /// Number of destructive operations (deleted nodes) in this preview.
+    #[must_use]
+    pub fn destructive(&self) -> usize {
+        self.changes
+            .iter()
+            .filter(|change| matches!(change, PreviewChange::Deleted { .. }))
+            .count()
+    }
+
+    /// Whether the preview contains destructive operations.
+    #[must_use]
+    pub fn is_destructive(&self) -> bool {
+        self.destructive() > 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NodeSnapshot {
+    text: String,
+    note: String,
+    color: Option<String>,
+    collapsed: bool,
+    parent: String,
+    index: usize,
+}
+
+fn snapshot_nodes(map: &MindMap) -> HashMap<String, NodeSnapshot> {
+    let mut out = HashMap::with_capacity(map.node_count());
+    let mut stack = vec![(&map.root, "", 0usize)];
+    while let Some((node, parent, index)) = stack.pop() {
+        out.insert(
+            node.id.clone(),
+            NodeSnapshot {
+                text: node.text.clone(),
+                note: node.note.clone(),
+                color: node.color.clone(),
+                collapsed: node.collapsed,
+                parent: parent.to_owned(),
+                index,
+            },
+        );
+        stack.extend(
+            node.children
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(index, child)| (child, node.id.as_str(), index)),
+        );
+    }
+    out
+}
+
+/// Compares two documents and describes every concrete difference.
+fn diff_maps(map: &MindMap, draft: &MindMap) -> Vec<PreviewChange> {
+    let before = snapshot_nodes(map);
+    let after = snapshot_nodes(draft);
+    let mut changes = Vec::new();
+
+    for (id, current) in &after {
+        match before.get(id) {
+            None => changes.push(PreviewChange::Added {
+                id: id.clone(),
+                text: current.text.clone(),
+                parent: current.parent.clone(),
+            }),
+            Some(previous) => {
+                if previous.text != current.text {
+                    changes.push(PreviewChange::Updated {
+                        id: id.clone(),
+                        field: "text".to_owned(),
+                        before: previous.text.clone(),
+                        after: current.text.clone(),
+                    });
+                }
+                if previous.note != current.note {
+                    changes.push(PreviewChange::Updated {
+                        id: id.clone(),
+                        field: "note".to_owned(),
+                        before: previous.note.clone(),
+                        after: current.note.clone(),
+                    });
+                }
+                if previous.color != current.color {
+                    changes.push(PreviewChange::Updated {
+                        id: id.clone(),
+                        field: "color".to_owned(),
+                        before: previous.color.clone().unwrap_or_default(),
+                        after: current.color.clone().unwrap_or_default(),
+                    });
+                }
+                if previous.collapsed != current.collapsed {
+                    changes.push(PreviewChange::Updated {
+                        id: id.clone(),
+                        field: "collapsed".to_owned(),
+                        before: previous.collapsed.to_string(),
+                        after: current.collapsed.to_string(),
+                    });
+                }
+                if previous.parent != current.parent || previous.index != current.index {
+                    changes.push(PreviewChange::Moved {
+                        id: id.clone(),
+                        from_parent: previous.parent.clone(),
+                        from_index: previous.index,
+                        to_parent: current.parent.clone(),
+                        to_index: current.index,
+                    });
+                }
+            }
+        }
+    }
+    for (id, previous) in &before {
+        if !after.contains_key(id) {
+            changes.push(PreviewChange::Deleted {
+                id: id.clone(),
+                text: previous.text.clone(),
+                parent: previous.parent.clone(),
+            });
+        }
+    }
+
+    let globals = [
+        ("title", map.title.clone(), draft.title.clone()),
+        ("theme", map.theme.clone(), draft.theme.clone()),
+        (
+            "layout",
+            format!("{:?}", map.layout),
+            format!("{:?}", draft.layout),
+        ),
+        (
+            "links",
+            format!("{:?}", map.links),
+            format!("{:?}", draft.links),
+        ),
+        (
+            "sources",
+            format!("{:?}", map.sources),
+            format!("{:?}", draft.sources),
+        ),
+    ];
+    for (field, old, new) in globals {
+        if old != new {
+            changes.push(PreviewChange::Global {
+                field: field.to_owned(),
+                before: old,
+                after: new,
+            });
+        }
+    }
+    changes.sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
+    changes
+}
+
+/// Builds a faithful preview by applying `plan` to a clone of `map`.
+/// The live document is never modified.
+///
+/// # Errors
+/// Returns [`AiError::InvalidAction`] when the plan cannot be applied or the
+/// resulting document fails validation. No partial preview is returned.
+pub fn build_preview(map: &MindMap, plan: &Plan) -> AiResult<PlanPreview> {
+    let mut draft = map.clone();
+    apply_actions(&mut draft, &plan.actions)
+        .map_err(|error| AiError::InvalidAction(error.to_string()))?;
+    draft
+        .validate()
+        .map_err(|error| AiError::InvalidAction(format!("validation failed: {error}")))?;
+
+    let changes = diff_maps(map, &draft);
+    Ok(PlanPreview {
+        reply: plan.reply.clone(),
+        plan: plan.clone(),
+        changes,
+        expected: map.clone(),
+        result: draft,
+    })
 }
 
 /// Parses a model response into a [`Plan`].
@@ -294,8 +615,14 @@ fn planned_deletions(map: &MindMap, actions: &[MapAction]) -> usize {
 }
 
 fn planned_nodes(actions: &[MapAction]) -> usize {
-    fn tree_nodes(node: &ActionNode) -> usize {
-        1 + node.children.iter().map(tree_nodes).sum::<usize>()
+    fn tree_nodes(root: &ActionNode) -> usize {
+        let mut count = 0;
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            count += 1;
+            stack.extend(node.children.iter());
+        }
+        count
     }
     actions
         .iter()
@@ -412,7 +739,7 @@ fn apply_one(
                 )));
             }
             let removed = map.remove(&id)?;
-            summary.node_ids.push(removed.id);
+            summary.node_ids.push(removed.id.clone());
         }
         MapAction::SetLayout { layout } => {
             map.set_layout(parse_layout(layout)?);
@@ -438,22 +765,34 @@ fn apply_one(
 }
 
 fn add_tree(map: &mut MindMap, parent: &str, index: usize, node: &ActionNode) -> Result<String> {
-    check_text("text", &node.text)?;
-    if let Some(note) = &node.note {
-        check_text("note", note)?;
+    // Pre-order with an explicit stack. Children are queued in reverse so the
+    // insertion order and the order of validation errors are unchanged.
+    let mut stack: Vec<(&ActionNode, String, usize)> = vec![(node, parent.to_owned(), index)];
+    let mut root_id = None;
+    while let Some((node, parent, index)) = stack.pop() {
+        check_text("text", &node.text)?;
+        if let Some(note) = &node.note {
+            check_text("note", note)?;
+        }
+        let id = map.add_child_at(&parent, index, node.text.clone())?;
+        apply_fields(
+            map,
+            &id,
+            node.note.as_deref(),
+            node.color.as_deref(),
+            node.collapsed,
+        )?;
+        if root_id.is_none() {
+            root_id = Some(id.clone());
+        }
+        stack.extend(
+            node.children
+                .iter()
+                .rev()
+                .map(|child| (child, id.clone(), usize::MAX)),
+        );
     }
-    let id = map.add_child_at(parent, index, node.text.clone())?;
-    apply_fields(
-        map,
-        &id,
-        node.note.as_deref(),
-        node.color.as_deref(),
-        node.collapsed,
-    )?;
-    for child in &node.children {
-        add_tree(map, &id, usize::MAX, child)?;
-    }
-    Ok(id)
+    root_id.ok_or_else(|| Error::Parse("empty action tree".to_owned()))
 }
 
 fn apply_fields(
@@ -518,17 +857,12 @@ fn check_text(field: &str, text: &str) -> Result<()> {
 }
 
 fn parse_layout(value: &str) -> Result<LayoutKind> {
-    match value.to_ascii_lowercase().as_str() {
-        "tree" | "bilateral" => Ok(LayoutKind::Tree),
-        "radial" => Ok(LayoutKind::Radial),
-        "logical" => Ok(LayoutKind::Logical),
-        "down" | "vertical" | "top-down" | "topdown" | "downtree" | "down_tree" => {
-            Ok(LayoutKind::Down)
-        }
-        other => Err(Error::Parse(format!(
-            "unknown layout {other:?}; expected radial, logical, tree or down"
-        ))),
-    }
+    let lowered = value.to_ascii_lowercase();
+    LayoutKind::parse(&lowered).ok_or_else(|| {
+        Error::Parse(format!(
+            "unknown layout {lowered:?}; expected radial, logical, tree or down"
+        ))
+    })
 }
 
 fn strip_code_fence(raw: &str) -> &str {
@@ -584,8 +918,315 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn limits_match_the_core_definitions() {
+        assert_eq!(MAX_TEXT_CHARS, mappamente_core::MAX_TEXT_CHARS);
+        assert_eq!(MAX_MARKDOWN_CHARS, mappamente_core::MAX_MARKDOWN_CHARS);
+    }
+
     fn root_id(map: &MindMap) -> String {
         map.root.id.clone()
+    }
+
+    #[test]
+    fn build_preview_reports_an_added_node_without_touching_the_map() {
+        let map = MindMap::new("Map", "Root");
+        let root = root_id(&map);
+        let plan = Plan {
+            reply: String::new(),
+            actions: vec![MapAction::AddNode {
+                parent_id: root.clone(),
+                text: "New".to_owned(),
+                index: None,
+                temp_id: None,
+                note: None,
+                color: None,
+                collapsed: None,
+            }],
+        };
+
+        let preview = build_preview(&map, &plan).unwrap();
+        assert!(
+            preview
+                .changes
+                .iter()
+                .any(|change| matches!(change, PreviewChange::Added { text, .. } if text == "New"))
+        );
+        assert_eq!(map.root.text, "Root");
+        assert!(map.root.children.is_empty());
+    }
+
+    fn with_actions(actions: Vec<MapAction>) -> Plan {
+        Plan {
+            reply: String::new(),
+            actions,
+        }
+    }
+
+    #[test]
+    fn build_preview_without_actions_has_no_changes() {
+        let map = MindMap::new("Map", "Root");
+        let preview = build_preview(&map, &with_actions(Vec::new())).unwrap();
+        assert!(preview.changes.is_empty());
+        assert!(!preview.is_destructive());
+    }
+
+    #[test]
+    fn build_preview_reports_an_updated_node() {
+        let map = MindMap::new("Map", "Root");
+        let root = root_id(&map);
+        let preview = build_preview(
+            &map,
+            &with_actions(vec![MapAction::UpdateNode {
+                node_id: root.clone(),
+                text: Some("Changed".to_owned()),
+                note: None,
+                color: None,
+                collapsed: None,
+            }]),
+        )
+        .unwrap();
+        assert!(preview.changes.iter().any(
+            |change| matches!(change, PreviewChange::Updated { id, field, before, after }
+                if id == &root && field == "text" && before == "Root" && after == "Changed")
+        ));
+    }
+
+    #[test]
+    fn multiple_updates_on_the_same_node_keep_a_stable_field_order() {
+        let map = MindMap::new("Map", "Root");
+        let root = root_id(&map);
+        let preview = build_preview(
+            &map,
+            &with_actions(vec![MapAction::UpdateNode {
+                node_id: root,
+                text: Some("Changed".to_owned()),
+                note: Some("A note".to_owned()),
+                color: Some("#ff8800".to_owned()),
+                collapsed: Some(true),
+            }]),
+        )
+        .unwrap();
+
+        let fields: Vec<&str> = preview
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                PreviewChange::Updated { field, .. } => Some(field.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fields, ["text", "note", "color", "collapsed"]);
+    }
+
+    #[test]
+    fn build_preview_reports_a_moved_node() {
+        let mut map = MindMap::new("Map", "Root");
+        let root = root_id(&map);
+        let a = map.add_child(&root, "A").unwrap();
+        let b = map.add_child(&root, "B").unwrap();
+        let preview = build_preview(
+            &map,
+            &with_actions(vec![MapAction::MoveNode {
+                node_id: a.clone(),
+                new_parent_id: b.clone(),
+                index: None,
+            }]),
+        )
+        .unwrap();
+        assert!(preview.changes.iter().any(
+            |change| matches!(change, PreviewChange::Moved { id, from_parent, to_parent, .. }
+                if id == &a && from_parent == &root && to_parent == &b)
+        ));
+    }
+
+    #[test]
+    fn build_preview_reports_a_deleted_node_as_destructive() {
+        let mut map = MindMap::new("Map", "Root");
+        let root = root_id(&map);
+        let child = map.add_child(&root, "Doomed").unwrap();
+        let preview = build_preview(
+            &map,
+            &with_actions(vec![MapAction::DeleteNode {
+                node_id: child.clone(),
+            }]),
+        )
+        .unwrap();
+        assert!(preview.changes.iter().any(
+            |change| matches!(change, PreviewChange::Deleted { id, text, .. }
+                if id == &child && text == "Doomed")
+        ));
+        assert!(preview.is_destructive());
+    }
+
+    #[test]
+    fn build_preview_reports_several_operations_in_one_plan() {
+        let mut map = MindMap::new("Map", "Root");
+        let root = root_id(&map);
+        let child = map.add_child(&root, "Old").unwrap();
+        let actions = vec![
+            MapAction::AddNode {
+                parent_id: root.clone(),
+                text: "New".to_owned(),
+                index: None,
+                temp_id: None,
+                note: None,
+                color: None,
+                collapsed: None,
+            },
+            MapAction::UpdateNode {
+                node_id: child.clone(),
+                text: Some("Updated".to_owned()),
+                note: None,
+                color: None,
+                collapsed: None,
+            },
+            MapAction::SetTitle {
+                title: "Renamed".to_owned(),
+            },
+        ];
+        let preview = build_preview(&map, &with_actions(actions)).unwrap();
+        assert!(
+            preview
+                .changes
+                .iter()
+                .any(|change| matches!(change, PreviewChange::Added { text, .. } if text == "New"))
+        );
+        assert!(preview.changes.iter().any(
+            |change| matches!(change, PreviewChange::Updated { id, after, .. }
+                if id == &child && after == "Updated")
+        ));
+        assert!(preview.changes.iter().any(
+            |change| matches!(change, PreviewChange::Global { field, after, .. }
+                if field == "title" && after == "Renamed")
+        ));
+    }
+
+    #[test]
+    fn build_preview_reports_title_theme_and_layout_changes() {
+        let map = MindMap::new("Map", "Root");
+        let actions = vec![
+            MapAction::SetTitle {
+                title: "New title".to_owned(),
+            },
+            MapAction::SetTheme {
+                theme: "ocean".to_owned(),
+            },
+            MapAction::SetLayout {
+                layout: "logical".to_owned(),
+            },
+        ];
+        let preview = build_preview(&map, &with_actions(actions)).unwrap();
+        for field in ["title", "theme", "layout"] {
+            assert!(
+                preview
+                    .changes
+                    .iter()
+                    .any(|change| matches!(change, PreviewChange::Global { field: name, .. } if name == field)),
+                "missing global change for {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_maps_reports_link_and_source_changes() {
+        use mappamente_core::model::{Link, Source};
+
+        let before = MindMap::new("Map", "Root");
+        let mut after = before.clone();
+        let node = after.add_child(&after.root.id.clone(), "Child").unwrap();
+        after.links.push(Link {
+            from: after.root.id.clone(),
+            to: node.clone(),
+            label: None,
+        });
+        after.sources.push(Source {
+            title: "Ref".to_owned(),
+            location: "https://example.com".to_owned(),
+        });
+        let changes = diff_maps(&before, &after);
+        assert!(changes.iter().any(
+            |change| matches!(change, PreviewChange::Global { field, .. } if field == "links")
+        ));
+        assert!(changes.iter().any(
+            |change| matches!(change, PreviewChange::Global { field, .. } if field == "sources")
+        ));
+    }
+
+    #[test]
+    fn build_preview_rejects_an_invalid_plan() {
+        let map = MindMap::new("Map", "Root");
+        let preview = build_preview(
+            &map,
+            &with_actions(vec![MapAction::AddNode {
+                parent_id: "n_missing".to_owned(),
+                text: "Orphan".to_owned(),
+                index: None,
+                temp_id: None,
+                note: None,
+                color: None,
+                collapsed: None,
+            }]),
+        );
+        assert!(preview.is_err());
+        assert!(
+            preview
+                .unwrap_err()
+                .to_string()
+                .contains("invalid AI action")
+        );
+    }
+
+    #[test]
+    fn build_preview_rejects_a_document_that_fails_final_validation() {
+        use mappamente_core::model::Link;
+
+        let mut map = MindMap::new("Map", "Root");
+        map.links.push(Link {
+            from: "n_missing".to_owned(),
+            to: "n_also_missing".to_owned(),
+            label: None,
+        });
+        let original = map.clone();
+        let result = build_preview(
+            &map,
+            &with_actions(vec![MapAction::SetTitle {
+                title: "Renamed".to_owned(),
+            }]),
+        );
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("validation failed")
+        );
+        assert_eq!(map, original);
+    }
+
+    #[test]
+    fn build_preview_never_mutates_the_original_document() {
+        let mut map = MindMap::new("Map", "Root");
+        let root = root_id(&map);
+        map.add_child(&root, "Keep").unwrap();
+        let original = map.clone();
+        let actions = vec![
+            MapAction::AddNode {
+                parent_id: root.clone(),
+                text: "Added".to_owned(),
+                index: None,
+                temp_id: None,
+                note: None,
+                color: None,
+                collapsed: None,
+            },
+            MapAction::SetTitle {
+                title: "Renamed".to_owned(),
+            },
+        ];
+        let preview = build_preview(&map, &with_actions(actions)).unwrap();
+        assert!(!preview.changes.is_empty());
+        assert_eq!(map, original);
     }
 
     #[test]

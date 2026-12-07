@@ -5,7 +5,10 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
-use mappamente_ai::{ChatMessage, ChatRequest, Protocol, ProviderClient, ProviderSettings};
+use mappamente_ai::{
+    AiError, ChatMessage, ChatRequest, MAX_RESPONSE_BYTES, Protocol, ProviderClient,
+    ProviderSettings,
+};
 use serde_json::{Value, json};
 
 struct RequestCapture {
@@ -71,6 +74,61 @@ fn mock_server(
         }
     });
     (format!("http://{address}"), handle)
+}
+
+/// Minimal server with full control over headers and body bytes. Request
+/// parsing is still done so the client can send its normal JSON body.
+fn mock_raw_server(
+    status: &str,
+    extra_headers: &str,
+    body: Vec<u8>,
+) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let status = status.to_owned();
+    let extra_headers = extra_headers.to_owned();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().unwrap();
+            }
+        }
+        if content_length > 0 {
+            let mut request_body = vec![0u8; content_length];
+            reader.read_exact(&mut request_body).unwrap();
+        }
+
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Connection: close\r\n\r\n"
+        )
+        .unwrap();
+        let _ = stream.write_all(&body);
+        let _ = stream.flush();
+    });
+    (format!("http://{address}"), handle)
+}
+
+fn openai_content_body(total_bytes: usize) -> Vec<u8> {
+    let fixed = r#"{"choices":[{"message":{"content":""}}]}"#.len();
+    assert!(total_bytes > fixed);
+    format!(
+        r#"{{"choices":[{{"message":{{"content":"{}"}}}}]}}"#,
+        "x".repeat(total_bytes - fixed)
+    )
+    .into_bytes()
 }
 
 fn settings(base_url: String, protocol: Protocol) -> ProviderSettings {
@@ -245,4 +303,89 @@ fn opencode_local_request_and_response() {
             .unwrap()
             .contains("User: hello")
     );
+}
+
+#[test]
+fn accepts_a_valid_response_below_the_limit() {
+    let prefix_len = r#"{"choices":[{"message":{"content":""}}]}"#.len();
+    let body = openai_content_body(1_024);
+    let (base, server) = mock_raw_server("200 OK", "", body);
+    let client = ProviderClient::new().unwrap();
+    let response = client
+        .send(&request(settings(base, Protocol::OpenAiCompatible)))
+        .unwrap();
+    assert_eq!(response.text.len(), 1_024 - prefix_len);
+    server.join().unwrap();
+}
+
+#[test]
+fn accepts_a_response_exactly_at_the_limit() {
+    let prefix_len = r#"{"choices":[{"message":{"content":""}}]}"#.len();
+    let body = openai_content_body(MAX_RESPONSE_BYTES);
+    let (base, server) = mock_raw_server("200 OK", "", body);
+    let client = ProviderClient::new().unwrap();
+    let response = client
+        .send(&request(settings(base, Protocol::OpenAiCompatible)))
+        .unwrap();
+    assert_eq!(response.text.len(), MAX_RESPONSE_BYTES - prefix_len);
+    server.join().unwrap();
+}
+
+#[test]
+fn rejects_a_response_over_the_limit_without_content_length() {
+    let body = openai_content_body(MAX_RESPONSE_BYTES + 1);
+    let (base, server) = mock_raw_server("200 OK", "", body);
+    let client = ProviderClient::new().unwrap();
+    let error = client
+        .send(&request(settings(base, Protocol::OpenAiCompatible)))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        AiError::ResponseTooLarge {
+            limit: MAX_RESPONSE_BYTES
+        }
+    ));
+    server.join().unwrap();
+}
+
+#[test]
+fn rejects_a_body_larger_than_a_false_small_content_length() {
+    let body = openai_content_body(2_048);
+    let (base, server) = mock_raw_server("200 OK", "Content-Length: 1024\r\n", body);
+    let client = ProviderClient::new().unwrap();
+    let error = client
+        .send(&request(settings(base, Protocol::OpenAiCompatible)))
+        .unwrap_err();
+    assert!(!matches!(
+        error,
+        AiError::ResponseTooLarge {
+            limit: MAX_RESPONSE_BYTES
+        }
+    ));
+    server.join().unwrap();
+}
+
+#[test]
+fn rejects_an_empty_response() {
+    let (base, server) = mock_raw_server("200 OK", "", Vec::new());
+    let client = ProviderClient::new().unwrap();
+    let error = client
+        .send(&request(settings(base, Protocol::OpenAiCompatible)))
+        .unwrap_err();
+    assert!(matches!(error, AiError::InvalidResponse(_)));
+    server.join().unwrap();
+}
+
+#[test]
+fn rejects_an_interrupted_response() {
+    let (base, server) = mock_raw_server("200 OK", "Content-Length: 2048\r\n", b"partial".to_vec());
+    let client = ProviderClient::new().unwrap();
+    let error = client
+        .send(&request(settings(base, Protocol::OpenAiCompatible)))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        AiError::Network(_) | AiError::InvalidResponse(_)
+    ));
+    server.join().unwrap();
 }

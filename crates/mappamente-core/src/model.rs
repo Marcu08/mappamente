@@ -13,6 +13,15 @@ use crate::error::{Error, Result};
 /// Version written to new files and accepted when loading.
 pub const FILE_VERSION: u32 = 1;
 
+/// Maximum length of a text field (node labels, notes, titles).
+///
+/// Shared by every component that writes into a document: the AI action
+/// protocol, the MCP server and the import paths.
+pub const MAX_TEXT_CHARS: usize = 10_000;
+
+/// Maximum length of a Markdown outline accepted for import.
+pub const MAX_MARKDOWN_CHARS: usize = 100_000;
+
 /// Native file extension, without the dot.
 pub const FILE_EXTENSION: &str = "mappa";
 
@@ -35,7 +44,7 @@ pub enum LayoutKind {
 }
 
 /// A single node (topic) of the map.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Node {
     pub id: NodeId,
     pub text: String,
@@ -53,6 +62,136 @@ pub struct Node {
     pub pos: Option<[f32; 2]>,
     #[serde(default)]
     pub children: Vec<Node>,
+}
+
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((left, right)) = stack.pop() {
+            if left.id != right.id
+                || left.text != right.text
+                || left.note != right.note
+                || left.color != right.color
+                || left.collapsed != right.collapsed
+                || left.pos != right.pos
+                || left.children.len() != right.children.len()
+            {
+                return false;
+            }
+            stack.extend(left.children.iter().zip(right.children.iter()));
+        }
+        true
+    }
+}
+
+/// Maximum depth cloned through the fast recursive path. Deeper documents use
+/// the iterative path so a valid but pathological map cannot exhaust the call
+/// stack.
+const CLONE_RECURSION_DEPTH: usize = 32;
+
+impl Clone for Node {
+    fn clone(&self) -> Self {
+        // Most maps are shallow. A bounded recursive copy avoids the task
+        // stack and repeated `split_off` allocations of the safe fallback,
+        // while the fallback still handles arbitrarily deep documents.
+        self.clone_recursive(0)
+            .unwrap_or_else(|| self.clone_iterative())
+    }
+}
+
+impl Node {
+    fn clone_recursive(&self, depth: usize) -> Option<Self> {
+        if depth > CLONE_RECURSION_DEPTH {
+            return None;
+        }
+        let mut children = Vec::with_capacity(self.children.len());
+        for child in &self.children {
+            children.push(child.clone_recursive(depth + 1)?);
+        }
+        Some(Self {
+            id: self.id.clone(),
+            text: self.text.clone(),
+            note: self.note.clone(),
+            color: self.color.clone(),
+            collapsed: self.collapsed,
+            pos: self.pos,
+            children,
+        })
+    }
+
+    fn clone_iterative(&self) -> Self {
+        // Post-order with an explicit stack, so cloning a deep chain does not
+        // consume the call stack. `done` holds completed subtrees in order.
+        enum Task<'a> {
+            Enter(&'a Node),
+            Exit(&'a Node),
+        }
+        let mut stack = vec![Task::Enter(self)];
+        let mut done: Vec<Node> = Vec::new();
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Enter(node) => {
+                    stack.push(Task::Exit(node));
+                    for child in node.children.iter().rev() {
+                        stack.push(Task::Enter(child));
+                    }
+                }
+                Task::Exit(node) => {
+                    let children = done.split_off(done.len() - node.children.len());
+                    done.push(Node {
+                        id: node.id.clone(),
+                        text: node.text.clone(),
+                        note: node.note.clone(),
+                        color: node.color.clone(),
+                        collapsed: node.collapsed,
+                        pos: node.pos,
+                        children,
+                    });
+                }
+            }
+        }
+        done.pop().expect("the root was visited")
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        // The derived destructor would recurse once per level. Move children
+        // into an explicit stack so deeply nested maps unwind safely.
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.extend(std::mem::take(&mut node.children));
+        }
+    }
+}
+
+impl LayoutKind {
+    /// Parses a layout name from a document field, a tool argument or an AI
+    /// action. Names are ASCII case-insensitive; aliases are kept for
+    /// compatibility with existing documents and clients.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "tree" | "bilateral" => Some(Self::Tree),
+            "radial" => Some(Self::Radial),
+            "logical" => Some(Self::Logical),
+            "down" | "vertical" | "top-down" | "topdown" | "downtree" | "down_tree" => {
+                Some(Self::Down)
+            }
+            _ => None,
+        }
+    }
+
+    /// Canonical name written to `.mappa` files and returned by tools.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::Radial => "radial",
+            Self::Logical => "logical",
+            Self::Down => "down",
+        }
+    }
 }
 
 impl Node {
@@ -76,7 +215,13 @@ impl Node {
     /// Number of nodes in this subtree, including `self`.
     #[must_use]
     pub fn node_count(&self) -> usize {
-        1 + self.children.iter().map(Node::node_count).sum::<usize>()
+        let mut count = 0;
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            count += 1;
+            stack.extend(node.children.iter());
+        }
+        count
     }
 
     /// Renders this subtree as an indented outline with node ids.
@@ -86,7 +231,10 @@ impl Node {
     /// is escaped for single-line display. The result has no trailing newline.
     #[must_use]
     pub fn outline_with_ids(&self) -> String {
-        fn walk(node: &Node, depth: usize, out: &mut String) {
+        let mut out = String::new();
+        // Explicit pre-order stack: deep chains must not consume call stack.
+        let mut stack = vec![(self, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
             for _ in 0..depth {
                 out.push_str("  ");
             }
@@ -128,13 +276,9 @@ impl Node {
             }
             out.push('\n');
 
-            for child in &node.children {
-                walk(child, depth + 1, out);
-            }
+            // Reverse so children are visited in their original order.
+            stack.extend(node.children.iter().rev().map(|child| (child, depth + 1)));
         }
-
-        let mut out = String::new();
-        walk(self, 0, &mut out);
         while out.ends_with('\n') {
             out.pop();
         }
@@ -438,13 +582,13 @@ impl MindMap {
     /// Clears every manual position, returning the tree to the automatic layout
     /// without changing the algorithm.
     pub fn clear_manual_positions(&mut self) {
-        fn clear(node: &mut Node) {
+        // Explicit stack: a valid document can be much deeper than the call
+        // stack, and `set_layout` reaches this method for every layout change.
+        let mut stack = vec![&mut self.root];
+        while let Some(node) = stack.pop() {
             node.pos = None;
-            for child in &mut node.children {
-                clear(child);
-            }
+            stack.extend(node.children.iter_mut());
         }
-        clear(&mut self.root);
     }
 
     /// Updates the modification timestamp.
@@ -479,7 +623,9 @@ impl MindMap {
     /// Renders the tree as an indented Markdown outline (no title).
     #[must_use]
     pub fn outline(&self) -> String {
-        fn walk(node: &Node, depth: usize, out: &mut String) {
+        let mut out = String::new();
+        let mut stack = vec![(&self.root, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
             for _ in 0..depth {
                 out.push_str("  ");
             }
@@ -488,13 +634,8 @@ impl MindMap {
                 out.push(if ch == '\n' || ch == '\r' { ' ' } else { ch });
             }
             out.push('\n');
-            for child in &node.children {
-                walk(child, depth + 1, out);
-            }
+            stack.extend(node.children.iter().rev().map(|child| (child, depth + 1)));
         }
-
-        let mut out = String::new();
-        walk(&self.root, 0, &mut out);
         while out.ends_with('\n') {
             out.pop();
         }
@@ -612,69 +753,88 @@ fn fresh_id(prefix: char) -> NodeId {
 }
 
 fn find_in<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
-    if node.id == id {
-        return Some(node);
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if current.id == id {
+            return Some(current);
+        }
+        stack.extend(current.children.iter());
     }
-    node.children.iter().find_map(|child| find_in(child, id))
+    None
 }
 
 fn find_mut_in<'a>(node: &'a mut Node, id: &str) -> Option<&'a mut Node> {
-    if node.id == id {
-        return Some(node);
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if current.id == id {
+            return Some(current);
+        }
+        stack.extend(current.children.iter_mut());
     }
-    node.children
-        .iter_mut()
-        .find_map(|child| find_mut_in(child, id))
+    None
 }
 
 fn find_parent_in<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
-    if node.children.iter().any(|child| child.id == id) {
-        return Some(node);
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if current.children.iter().any(|child| child.id == id) {
+            return Some(current);
+        }
+        stack.extend(current.children.iter());
     }
-    node.children
-        .iter()
-        .find_map(|child| find_parent_in(child, id))
+    None
 }
 
 fn depth_in(node: &Node, id: &str, depth: usize) -> Option<usize> {
-    if node.id == id {
-        return Some(depth);
+    let mut stack = vec![(node, depth)];
+    while let Some((current, current_depth)) = stack.pop() {
+        if current.id == id {
+            return Some(current_depth);
+        }
+        stack.extend(
+            current
+                .children
+                .iter()
+                .map(|child| (child, current_depth + 1)),
+        );
     }
-    node.children
-        .iter()
-        .find_map(|child| depth_in(child, id, depth + 1))
+    None
 }
 
 fn contains_id(node: &Node, id: &str) -> bool {
-    node.id == id || node.children.iter().any(|child| contains_id(child, id))
+    find_in(node, id).is_some()
 }
 
 fn remove_in(node: &mut Node, id: &str) -> Option<Node> {
-    if let Some(index) = node.children.iter().position(|child| child.id == id) {
-        return Some(node.children.remove(index));
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if let Some(index) = current.children.iter().position(|child| child.id == id) {
+            return Some(current.children.remove(index));
+        }
+        stack.extend(current.children.iter_mut());
     }
-    node.children
-        .iter_mut()
-        .find_map(|child| remove_in(child, id))
+    None
 }
 
 fn collect_ids(node: &Node, used: &mut HashSet<NodeId>) {
-    used.insert(node.id.clone());
-    for child in &node.children {
-        collect_ids(child, used);
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        used.insert(current.id.clone());
+        stack.extend(current.children.iter());
     }
 }
 
 fn assign_fresh_ids(node: &mut Node, used: &mut HashSet<NodeId>) {
-    loop {
-        let id = fresh_id('n');
-        if used.insert(id.clone()) {
-            node.id = id;
-            break;
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        loop {
+            let id = fresh_id('n');
+            if used.insert(id.clone()) {
+                current.id = id;
+                break;
+            }
         }
-    }
-    for child in &mut node.children {
-        assign_fresh_ids(child, used);
+        stack.extend(current.children.iter_mut());
     }
 }
 
@@ -725,24 +885,26 @@ fn validate_sources(sources: &[Source]) -> Result<()> {
 }
 
 fn validate_node<'a>(node: &'a Node, seen: &mut HashSet<&'a str>) -> Result<()> {
-    if !is_valid_id(&node.id) {
-        return Err(Error::InvalidId(node.id.clone()));
-    }
-    if !seen.insert(node.id.as_str()) {
-        return Err(Error::DuplicateId(node.id.clone()));
-    }
-    if let Some(color) = &node.color
-        && !is_valid_color(color)
-    {
-        return Err(Error::InvalidColor(color.clone()));
-    }
-    if let Some([x, y]) = node.pos
-        && (!x.is_finite() || !y.is_finite())
-    {
-        return Err(Error::InvalidPosition);
-    }
-    for child in &node.children {
-        validate_node(child, seen)?;
+    // Pre-order walk with an explicit stack: validation order is unchanged.
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if !is_valid_id(&node.id) {
+            return Err(Error::InvalidId(node.id.clone()));
+        }
+        if !seen.insert(node.id.as_str()) {
+            return Err(Error::DuplicateId(node.id.clone()));
+        }
+        if let Some(color) = &node.color
+            && !is_valid_color(color)
+        {
+            return Err(Error::InvalidColor(color.clone()));
+        }
+        if let Some([x, y]) = node.pos
+            && (!x.is_finite() || !y.is_finite())
+        {
+            return Err(Error::InvalidPosition);
+        }
+        stack.extend(node.children.iter().rev());
     }
     Ok(())
 }
@@ -750,6 +912,30 @@ fn validate_node<'a>(node: &'a Node, seen: &mut HashSet<&'a str>) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_names_round_trip_and_keep_legacy_aliases() {
+        for kind in [
+            LayoutKind::Tree,
+            LayoutKind::Radial,
+            LayoutKind::Logical,
+            LayoutKind::Down,
+        ] {
+            assert_eq!(LayoutKind::parse(kind.as_str()), Some(kind));
+            assert_eq!(LayoutKind::parse(&kind.as_str().to_uppercase()), Some(kind));
+        }
+        assert_eq!(LayoutKind::parse("bilateral"), Some(LayoutKind::Tree));
+        for alias in ["vertical", "top-down", "topdown", "downtree", "down_tree"] {
+            assert_eq!(LayoutKind::parse(alias), Some(LayoutKind::Down));
+        }
+        assert_eq!(LayoutKind::parse("circular"), None);
+    }
+
+    #[test]
+    fn shared_limits_keep_their_original_values() {
+        assert_eq!(MAX_TEXT_CHARS, 10_000);
+        assert_eq!(MAX_MARKDOWN_CHARS, 100_000);
+    }
 
     fn map_with_children() -> (MindMap, NodeId, NodeId) {
         let mut map = MindMap::new("Test", "Root");
@@ -1000,10 +1186,8 @@ mod tests {
     #[test]
     fn validation_detects_duplicate_ids() {
         let mut map = MindMap::new("Test", "Root");
-        let duplicate = Node {
-            id: map.root.id.clone(),
-            ..Node::new("Clash")
-        };
+        let mut duplicate = Node::new("Clash");
+        duplicate.id = map.root.id.clone();
         map.root.children.push(duplicate);
         assert!(matches!(map.validate(), Err(Error::DuplicateId(_))));
     }
@@ -1085,6 +1269,86 @@ mod tests {
         );
         assert_eq!(map.outline_with_ids(), expected);
         assert_eq!(map.root.outline_with_ids(), map.outline_with_ids());
+    }
+
+    fn set_all_positions(map: &mut MindMap) {
+        let mut stack = vec![&mut map.root];
+        while let Some(node) = stack.pop() {
+            node.pos = Some([1.0, 2.0]);
+            stack.extend(node.children.iter_mut());
+        }
+    }
+
+    fn all_positions_cleared(map: &MindMap) -> bool {
+        let mut stack = vec![&map.root];
+        while let Some(node) = stack.pop() {
+            if node.pos.is_some() {
+                return false;
+            }
+            stack.extend(node.children.iter());
+        }
+        true
+    }
+
+    #[test]
+    fn clear_manual_positions_handles_small_and_balanced_maps() {
+        let mut small = MindMap::new("Small", "Root");
+        let child = small.add_child(&small.root.id.clone(), "Child").unwrap();
+        small.set_pos(&child, Some([3.0, 4.0])).unwrap();
+        small.clear_manual_positions();
+        assert!(all_positions_cleared(&small));
+
+        let mut balanced = crate::bench_data::generate(crate::bench_data::DatasetSpec::new(
+            200,
+            crate::bench_data::Shape::Balanced,
+        ));
+        set_all_positions(&mut balanced);
+        balanced.clear_manual_positions();
+        assert!(all_positions_cleared(&balanced));
+    }
+
+    #[test]
+    fn set_layout_clears_positions_repeatedly_on_a_deep_chain() {
+        let mut map = crate::bench_data::generate(crate::bench_data::DatasetSpec::new(
+            10_000,
+            crate::bench_data::Shape::Deep,
+        ));
+        for kind in [LayoutKind::Logical, LayoutKind::Radial, LayoutKind::Down] {
+            set_all_positions(&mut map);
+            map.set_layout(kind);
+            assert_eq!(map.layout, kind);
+            assert!(all_positions_cleared(&map));
+        }
+    }
+
+    #[test]
+    fn clearing_positions_preserves_layout_geometry() {
+        use crate::layout::{Layout, LayoutOptions, Metrics};
+
+        let mut map = crate::bench_data::generate(crate::bench_data::DatasetSpec::new(
+            5_000,
+            crate::bench_data::Shape::Deep,
+        ));
+        let clean = crate::bench_data::generate(crate::bench_data::DatasetSpec::new(
+            5_000,
+            crate::bench_data::Shape::Deep,
+        ));
+        set_all_positions(&mut map);
+        map.clear_manual_positions();
+        assert!(all_positions_cleared(&map));
+
+        for kind in [
+            LayoutKind::Tree,
+            LayoutKind::Radial,
+            LayoutKind::Logical,
+            LayoutKind::Down,
+        ] {
+            let computed =
+                Layout::compute_with(&map, kind, Metrics::default(), LayoutOptions::default());
+            let baseline =
+                Layout::compute_with(&clean, kind, Metrics::default(), LayoutOptions::default());
+            assert_eq!(computed, baseline, "layout changed for {kind:?}");
+        }
     }
 
     #[test]

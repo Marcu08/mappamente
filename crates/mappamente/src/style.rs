@@ -65,61 +65,46 @@ impl Tokens {
     #[must_use]
     pub fn for_theme(theme: &str) -> Self {
         let palette = Palette::by_name(theme);
+        // These tokens mirror `Palette` on purpose: the editor and the SVG/PDF/JPEG
+        // export must use the same background, surface, text and accent values.
+        // The remaining chrome-only shades have no palette counterpart.
         let accent = color(palette.accent);
-        let (dark, bg, surface, raised, muted, border, border_strong, text, muted_text, faint) =
-            match palette.name {
-                "light" => (
-                    false,
-                    rgb(0xf6f6f7),
-                    rgb(0xffffff),
-                    rgb(0xffffff),
-                    rgb(0xf0f0f3),
-                    rgb(0xe4e4e9),
-                    rgb(0xd1d1d9),
-                    rgb(0x18181b),
-                    rgb(0x71717a),
-                    rgb(0xa1a1aa),
-                ),
-                "paper" => (
-                    false,
-                    rgb(0xf4efe6),
-                    rgb(0xfbf6ec),
-                    rgb(0xfffcf6),
-                    rgb(0xefe7d9),
-                    rgb(0xe2d7c5),
-                    rgb(0xcfc0aa),
-                    rgb(0x2b241e),
-                    rgb(0x7a6957),
-                    rgb(0xa39078),
-                ),
-                "ocean" => (
-                    true,
-                    rgb(0x09171a),
-                    rgb(0x0f2226),
-                    rgb(0x143036),
-                    rgb(0x18343a),
-                    rgb(0x214248),
-                    rgb(0x2d5961),
-                    rgb(0xe6f4f1),
-                    rgb(0x8fb8bb),
-                    rgb(0x648f93),
-                ),
-                _ => (
-                    true,
-                    rgb(0x0d0d10),
-                    rgb(0x151519),
-                    rgb(0x1b1b21),
-                    rgb(0x202027),
-                    rgb(0x2a2a32),
-                    rgb(0x3a3a45),
-                    rgb(0xededf0),
-                    rgb(0x9a9aa6),
-                    rgb(0x6e6e7a),
-                ),
-            };
+        let bg = color(palette.background);
+        let surface = color(palette.toolbar);
+        let text = color(palette.text);
+        let (raised, muted, border, border_strong, faint) = match palette.name {
+            "light" => (
+                rgb(0xffffff),
+                rgb(0xf0f0f3),
+                rgb(0xe4e4e9),
+                rgb(0xd1d1d9),
+                rgb(0xa1a1aa),
+            ),
+            "paper" => (
+                rgb(0xfffcf6),
+                rgb(0xefe7d9),
+                rgb(0xe2d7c5),
+                rgb(0xcfc0aa),
+                rgb(0xa39078),
+            ),
+            "ocean" => (
+                rgb(0x143036),
+                rgb(0x18343a),
+                rgb(0x214248),
+                rgb(0x2d5961),
+                rgb(0x648f93),
+            ),
+            _ => (
+                rgb(0x1b1b21),
+                rgb(0x202027),
+                rgb(0x2a2a32),
+                rgb(0x3a3a45),
+                rgb(0x6e6e7a),
+            ),
+        };
         let branches = palette.branch_fills().map(color);
         Self {
-            dark,
+            dark: palette.is_dark(),
             bg,
             surface,
             surface_raised: raised,
@@ -127,19 +112,19 @@ impl Tokens {
             border,
             border_strong,
             text,
-            text_muted: muted_text,
+            text_muted: color(palette.muted_text),
             text_faint: faint,
             accent,
-            accent_text: readable_on(accent),
+            accent_text: color(palette.accent_text),
             accent_soft: mix(accent, surface, 0.84),
             selection: with_alpha(accent, 42),
-            shadow: if dark {
+            shadow: if palette.is_dark() {
                 Color32::from_black_alpha(120)
             } else {
                 Color32::from_black_alpha(26)
             },
-            grid: if dark { rgb(0x23232b) } else { rgb(0xd9d9e0) },
-            edge: if dark { rgb(0x4a4a58) } else { rgb(0xb6b6c1) },
+            grid: color(palette.grid),
+            edge: color(palette.edge),
             error: rgb(0xd33a3a),
             warning: rgb(0xd97706),
             success: rgb(0x2e9e6b),
@@ -413,6 +398,54 @@ mod tests {
             light.node_fill(Some(0), 1, Some(Color32::RED)),
             Color32::RED
         );
+    }
+
+    #[test]
+    fn tokens_share_the_export_palette_for_all_themes() {
+        for name in Palette::NAMES {
+            let palette = Palette::by_name(name);
+            let tokens = Tokens::for_theme(name);
+            assert_eq!(tokens.bg, color(palette.background), "{name}: background");
+            assert_eq!(tokens.surface, color(palette.toolbar), "{name}: surface");
+            assert_eq!(tokens.text, color(palette.text), "{name}: text");
+            assert_eq!(
+                tokens.text_muted,
+                color(palette.muted_text),
+                "{name}: muted text"
+            );
+            assert_eq!(tokens.grid, color(palette.grid), "{name}: grid");
+            assert_eq!(tokens.edge, color(palette.edge), "{name}: edge");
+            assert_eq!(tokens.accent, color(palette.accent), "{name}: accent");
+            assert_eq!(
+                tokens.accent_text,
+                color(palette.accent_text),
+                "{name}: accent text"
+            );
+            assert_eq!(
+                tokens.branches,
+                palette.branch_fills().map(color),
+                "{name}: branch fills"
+            );
+        }
+    }
+
+    #[test]
+    fn accent_text_is_legible_on_every_theme() {
+        for name in Palette::NAMES {
+            let tokens = Tokens::for_theme(name);
+            let foreground = relative_luminance(tokens.accent_text);
+            let background = relative_luminance(tokens.accent);
+            let (lighter, darker) = if foreground > background {
+                (foreground, background)
+            } else {
+                (background, foreground)
+            };
+            let contrast = (lighter + 0.05) / (darker + 0.05);
+            assert!(
+                contrast >= 4.5,
+                "{name}: accent text contrast {contrast:.2} is below WCAG AA"
+            );
+        }
     }
 
     #[test]

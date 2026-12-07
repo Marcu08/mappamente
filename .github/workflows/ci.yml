@@ -11,16 +11,87 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# The toolchain is pinned per job instead of a rust-toolchain.toml so local
+# builds keep using the developer's installed toolchain. The minimum supported
+# version is also declared as `rust-version` in Cargo.toml.
+
 jobs:
-  test:
-    name: test (${{ matrix.os }})
+  check:
+    name: check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux window dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libgl1-mesa-dev \
+            fonts-dejavu-core
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master as of 2026-12-06
+        with:
+          toolchain: "1.95"
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: check-${{ matrix.os }}-1.95
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build
+        run: cargo build --workspace --locked
+
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --locked --no-deps
+
+  package:
+    name: package (${{ matrix.artifact }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: linux-x64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: windows-x64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: macos-arm64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Linux window dependencies
         if: runner.os == 'Linux'
@@ -37,18 +108,128 @@ jobs:
             libgl1-mesa-dev
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master as of 2026-12-06
         with:
-          components: rustfmt, clippy
+          toolchain: "1.95"
+          targets: ${{ matrix.target }}
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: package-${{ matrix.target }}-1.95
 
-      - name: Format
-        run: cargo fmt --all -- --check
+      - name: Version from Cargo.toml (one source of truth)
+        shell: bash
+        run: |
+          version="$(cargo pkgid -p mappamente | sed -E 's/.*[#@]([^#@]+)$/\1/')"
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
 
-      - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} -p mappamente --bin mappamente --bin mappamente-desktop -p mappamente-mcp --bin mappamente-mcp
 
-      - name: Test
-        run: cargo test --all
+      - name: Embed Windows icon
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:GITHUB_WORKSPACE/scripts/embed-icon.ps1" `
+            -Exe "target/${{ matrix.target }}/release/mappamente-desktop.exe" `
+            -Icon "assets/mappamente.ico"
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = "Mappamente-$env:APP_VERSION-windows-x64.zip"
+          $stage = Join-Path $env:RUNNER_TEMP 'mappamente-package'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'docs') | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'assets') | Out-Null
+          Copy-Item "target/$env:TARGET/release/mappamente-desktop.exe" -Destination (Join-Path $stage 'mappamente-desktop.exe')
+          Copy-Item "target/$env:TARGET/release/mappamente.exe" -Destination $stage
+          Copy-Item "target/$env:TARGET/release/mappamente-mcp.exe" -Destination $stage
+          Copy-Item 'README.md','CHANGELOG.md','LICENSE-MIT','LICENSE-APACHE' -Destination $stage
+          Copy-Item 'assets/mappamente.ico' -Destination (Join-Path $stage 'assets')
+          Copy-Item 'docs/BUILDING.md','docs/cli.md','docs/design.md','docs/file-format.md','docs/logo.svg','docs/preview.png','docs/preview-dark.png' -Destination (Join-Path $stage 'docs')
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          "$hash  $archive" | Out-File -Encoding ascii "$archive.sha256"
+        env:
+          TARGET: ${{ matrix.target }}
+
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="Mappamente-${APP_VERSION}-linux-x64.tar.gz"
+          stage="$(mktemp -d)"
+          mkdir -p "$stage/docs"
+          cp "target/${{ matrix.target }}/release/mappamente-desktop" "$stage/mappamente-desktop"
+          cp "target/${{ matrix.target }}/release/mappamente" "$stage/mappamente"
+          cp "target/${{ matrix.target }}/release/mappamente-mcp" "$stage/mappamente-mcp"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$stage/"
+          cp docs/BUILDING.md docs/cli.md docs/design.md docs/file-format.md docs/logo.svg docs/preview.png docs/preview-dark.png "$stage/docs/"
+          tar -czf "$archive" -C "$stage" .
+          sha256sum "$archive" > "$archive.sha256"
+
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="Mappamente-${APP_VERSION}-macos-arm64.zip"
+          stage="$(mktemp -d)"
+          mkdir -p "$stage/docs"
+          cp "target/${{ matrix.target }}/release/mappamente-desktop" "$stage/mappamente-desktop"
+          cp "target/${{ matrix.target }}/release/mappamente" "$stage/mappamente"
+          cp "target/${{ matrix.target }}/release/mappamente-mcp" "$stage/mappamente-mcp"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$stage/"
+          cp docs/BUILDING.md docs/cli.md docs/design.md docs/file-format.md docs/logo.svg docs/preview.png docs/preview-dark.png "$stage/docs/"
+          (cd "$stage" && zip -q -r "$GITHUB_WORKSPACE/$archive" .)
+          (cd "$GITHUB_WORKSPACE" && shasum -a 256 "$archive" > "$archive.sha256")
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Mappamente-${{ env.APP_VERSION }}-${{ matrix.artifact }}
+          path: |
+            Mappamente-*.zip
+            Mappamente-*.tar.gz
+            Mappamente-*.sha256
+          if-no-files-found: error
+
+  security:
+    name: dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master as of 2026-12-06
+        with:
+          toolchain: "1.95"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: security-1.95
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@68bc8ff9a9a827155d5725d2e0e7212206c01fe6 # cargo-audit tag
+        with:
+          tool: cargo-audit
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@f2893da0a08595e281c0624d30b0bb0d03c92265 # cargo-deny tag
+        with:
+          tool: cargo-deny
+
+      - name: Audit known vulnerabilities
+        run: cargo audit
+
+      - name: Check licenses, bans and sources
+        run: cargo deny check licenses bans sources advisories

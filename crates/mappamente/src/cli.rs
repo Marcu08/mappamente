@@ -161,19 +161,28 @@ fn new_map(args: NewArgs) -> Result<()> {
 fn convert(args: ConvertArgs) -> Result<()> {
     let mut map = io::load_path(&args.input)
         .with_context(|| format!("cannot read {}", args.input.display()))?;
-    if let Some(layout) = args.layout {
-        map.set_layout(layout.into());
-    }
-    if let Some(theme) = args.theme {
-        map.theme = theme;
-    }
+    let original_revision = map.modified_at;
+    let before = map.clone();
 
     let output = with_default_extension(args.output, "mappa");
     ensure_supported_output(&output)?;
     ensure_writable(&output, args.force)?;
     create_parent(&output)?;
 
-    if io::extension(&output).as_deref() == Some("svg") {
+    if let Some(layout) = args.layout {
+        map.set_layout(layout.into());
+    }
+    if let Some(theme) = args.theme {
+        map.theme = theme;
+    }
+    // Only an effective document change should advance the revision. Copying
+    // an unchanged map to another path must not create a new revision.
+    if map.layout != before.layout || map.theme != before.theme || map.root != before.root {
+        map.touch();
+    }
+
+    let output_extension = io::extension(&output);
+    if output_extension.as_deref() == Some("svg") {
         let svg = svg::to_svg(
             &map,
             &SvgOptions {
@@ -183,6 +192,20 @@ fn convert(args: ConvertArgs) -> Result<()> {
         );
         json::write_atomic(&output, svg.as_bytes())
             .with_context(|| format!("cannot write {}", output.display()))?;
+    } else if matches!(output_extension.as_deref(), Some("mappa" | "json"))
+        && same_file(&output, &args.input)
+    {
+        // In-place native conversion must not overwrite a concurrent edit.
+        match json::save_if_current(&output, &map, Some(original_revision)) {
+            Ok(json::SaveResult::Saved(_)) => {}
+            Ok(json::SaveResult::Conflict { .. }) => bail!(
+                "{} changed on disk during conversion; retry",
+                output.display()
+            ),
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot write {}", output.display()));
+            }
+        }
     } else {
         io::save_path(&output, &map)
             .with_context(|| format!("cannot write {}", output.display()))?;
@@ -190,6 +213,16 @@ fn convert(args: ConvertArgs) -> Result<()> {
 
     println!("Converted {} -> {}", args.input.display(), output.display());
     Ok(())
+}
+
+fn same_file(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 fn render(args: RenderArgs) -> Result<()> {

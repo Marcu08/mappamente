@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+use mappamente_core::bench_data::{DatasetSpec, Shape, generate};
 use mappamente_core::io;
 use mappamente_core::model::LayoutKind;
 
@@ -47,6 +48,119 @@ fn assert_failure(output: Output, needle: &str) {
         stderr.to_lowercase().contains(&needle.to_lowercase()),
         "stderr did not contain {needle:?}: {stderr}"
     );
+}
+
+#[test]
+fn smoke_cli_help_loads_and_runs_without_a_display() {
+    let stdout = assert_success(run([OsStr::new("--help")]));
+    assert!(stdout.contains("mappamente"), "{stdout}");
+    assert!(stdout.contains("render"), "{stdout}");
+}
+
+fn deep_document(version: Option<u32>, depth: usize) -> Vec<u8> {
+    let mut text = String::with_capacity(depth * 2 + 64);
+    text.push('{');
+    if let Some(version) = version {
+        text.push_str(&format!("\"version\":{version},"));
+    }
+    text.push_str("\"x\":");
+    for _ in 0..depth {
+        text.push('[');
+    }
+    text.push('0');
+    for _ in 0..depth {
+        text.push(']');
+    }
+    text.push('}');
+    text.into_bytes()
+}
+
+fn assert_deep_json_is_rejected_without_overflow(label: &str, version: Option<u32>) {
+    let directory = temporary_directory(label);
+    let input = directory.join("deep.json");
+    let output = directory.join("out.mappa");
+    fs::write(&input, deep_document(version, 200_000)).unwrap();
+
+    let result = run([OsStr::new("convert"), input.as_os_str(), output.as_os_str()]);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr).to_ascii_lowercase();
+    assert!(stderr.contains("version"), "unexpected stderr: {stderr}");
+    assert!(
+        !stderr.contains("overflow"),
+        "CLI overflowed on deep JSON: {stderr}"
+    );
+    assert!(!output.exists(), "partial output was created");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn deep_unsupported_json_is_rejected_without_stack_overflow() {
+    assert_deep_json_is_rejected_without_overflow("deep-unsupported", Some(99));
+}
+
+#[test]
+fn deep_missing_version_json_is_rejected_without_stack_overflow() {
+    assert_deep_json_is_rejected_without_overflow("deep-missing", None);
+}
+
+#[test]
+fn deep_current_version_map_still_converts() {
+    let directory = temporary_directory("deep-current");
+    let input = directory.join("deep.mappa");
+    let output = directory.join("out.mappa");
+    io::json::save(&input, &generate(DatasetSpec::new(500, Shape::Deep))).unwrap();
+
+    assert_success(run([
+        OsStr::new("convert"),
+        input.as_os_str(),
+        output.as_os_str(),
+    ]));
+    assert!(output.exists());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn smoke_bundled_demo_can_be_loaded_saved_and_exported() {
+    let directory = temporary_directory("smoke");
+    let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/demo.mappa")
+        .canonicalize()
+        .expect("bundled demo map");
+    // Loading takes a shared lock and creates a sibling lock file. Work on a
+    // copy so the test never writes into the tracked docs directory.
+    let demo = directory.join("demo.mappa");
+    fs::copy(&bundled, &demo).unwrap();
+    let copy = directory.join("saved.mappa");
+    let svg = directory.join("saved.svg");
+
+    // Load and save through the same persistence code the GUI uses.
+    assert_success(run([
+        OsStr::new("convert"),
+        demo.as_os_str(),
+        copy.as_os_str(),
+    ]));
+    let map = io::json::load(&copy).unwrap();
+    assert!(map.node_count() > 1);
+
+    // Export to SVG and confirm the document is complete and well formed.
+    assert_success(run([
+        OsStr::new("render"),
+        copy.as_os_str(),
+        svg.as_os_str(),
+    ]));
+    let markup = fs::read_to_string(&svg).unwrap();
+    let document = roxmltree::Document::parse(&markup).unwrap();
+    assert_eq!(document.root_element().tag_name().name(), "svg");
+    assert!(markup.contains(&format!("<title>{}</title>", map.title)));
+    assert!(
+        document
+            .descendants()
+            .filter(|node| node.has_tag_name("text"))
+            .count()
+            > 1
+    );
+
+    fs::remove_dir_all(&directory).unwrap();
 }
 
 #[test]
@@ -161,6 +275,108 @@ fn convert_applies_layout_override() {
     ]));
 
     assert_eq!(io::json::load(&target).unwrap().layout, LayoutKind::Logical);
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn convert_in_place_updates_revisions_and_cas_detects_the_change() {
+    let directory = temporary_directory("convert-revision");
+    let path = directory.join("map.mappa");
+    let mut map = mappamente_core::MindMap::new("CLI", "Root");
+    map.add_child(&map.root.id.clone(), "Child").unwrap();
+    io::json::save(&path, &map).unwrap();
+
+    let original = io::json::load(&path).unwrap();
+    let original_revision = original.modified_at;
+
+    assert_success(run([
+        OsStr::new("convert"),
+        path.as_os_str(),
+        path.as_os_str(),
+        OsStr::new("--layout"),
+        OsStr::new("logical"),
+        OsStr::new("--force"),
+    ]));
+    let after_layout = io::json::load(&path).unwrap();
+    assert_eq!(after_layout.layout, LayoutKind::Logical);
+    assert!(after_layout.modified_at > original_revision);
+
+    let conflict = io::json::save_if_current(&path, &original, Some(original_revision)).unwrap();
+    assert!(matches!(
+        conflict,
+        io::json::SaveResult::Conflict {
+            expected: Some(expected),
+            actual: Some(actual),
+        } if expected == original_revision && actual == after_layout.modified_at
+    ));
+
+    assert_success(run([
+        OsStr::new("convert"),
+        path.as_os_str(),
+        path.as_os_str(),
+        OsStr::new("--theme"),
+        OsStr::new("ocean"),
+        OsStr::new("--force"),
+    ]));
+    let after_theme = io::json::load(&path).unwrap();
+    assert_eq!(after_theme.theme, "ocean");
+    assert!(after_theme.modified_at > after_layout.modified_at);
+
+    assert_success(run([
+        OsStr::new("convert"),
+        path.as_os_str(),
+        path.as_os_str(),
+        OsStr::new("--force"),
+    ]));
+    let unchanged = io::json::load(&path).unwrap();
+    assert_eq!(unchanged.modified_at, after_theme.modified_at);
+    assert_eq!(unchanged, after_theme);
+
+    let target = directory.join("converted.mappa");
+    assert_success(run([
+        OsStr::new("convert"),
+        path.as_os_str(),
+        target.as_os_str(),
+        OsStr::new("--layout"),
+        OsStr::new("radial"),
+    ]));
+    let converted = io::json::load(&target).unwrap();
+    assert_eq!(converted.layout, LayoutKind::Radial);
+    assert!(converted.modified_at > after_theme.modified_at);
+
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn convert_in_place_requires_force_and_errors_leave_the_file_intact() {
+    let directory = temporary_directory("convert-force");
+    let path = directory.join("map.mappa");
+    let map = mappamente_core::MindMap::new("CLI", "Root");
+    io::json::save(&path, &map).unwrap();
+    let before = fs::read(&path).unwrap();
+
+    let without_force = run([
+        OsStr::new("convert"),
+        path.as_os_str(),
+        path.as_os_str(),
+        OsStr::new("--layout"),
+        OsStr::new("logical"),
+    ]);
+    assert_failure(without_force, "already exists");
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    let unsupported = directory.join("out.txt");
+    let failed = run([
+        OsStr::new("convert"),
+        path.as_os_str(),
+        unsupported.as_os_str(),
+        OsStr::new("--layout"),
+        OsStr::new("logical"),
+    ]);
+    assert_failure(failed, "unsupported output");
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(io::json::load(&path).unwrap().modified_at, map.modified_at);
+
     fs::remove_dir_all(&directory).unwrap();
 }
 

@@ -51,6 +51,13 @@ pub enum AiError {
         message: String,
     },
 
+    /// The provider response exceeded the explicit body-size limit.
+    #[error("the AI response exceeded the {limit}-byte limit")]
+    ResponseTooLarge {
+        /// Maximum accepted response body size.
+        limit: usize,
+    },
+
     /// The model response was not JSON in the expected shape.
     #[error("the AI response was not valid JSON: {0}")]
     InvalidResponse(String),

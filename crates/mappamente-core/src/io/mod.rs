@@ -6,6 +6,7 @@ pub mod markdown;
 pub mod recovery;
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use crate::error::{Error, Result};
@@ -32,12 +33,26 @@ pub(crate) fn ensure_file_size(path: &Path) -> Result<()> {
 ///
 /// Supported inputs: `.mappa`/`.json` (native) and `.md`/`.markdown` (outline).
 pub fn load_path(path: &Path) -> Result<MindMap> {
+    load_path_with_revision(path).map(|(map, _)| map)
+}
+
+/// Loads a map together with the revision of the exact content it came from.
+///
+/// Native maps use their `modified_at` revision. Markdown outlines are opened
+/// and read once; the same bytes are hashed and parsed, so a concurrent write
+/// cannot attach the hash of one version to the map of another.
+pub fn load_path_with_revision(path: &Path) -> Result<(MindMap, u64)> {
     ensure_file_size(path)?;
     match extension(path).as_deref() {
-        Some("mappa" | "json") => json::load(path),
+        Some("mappa" | "json") => {
+            let map = json::load(path)?;
+            let revision = map.modified_at;
+            Ok((map, revision))
+        }
         Some("md" | "markdown") => {
-            let text = fs::read_to_string(path)?;
-            markdown::from_markdown(&text)
+            let (bytes, revision) = read_bounded(path)?;
+            let map = markdown_from_bytes(&bytes)?;
+            Ok((map, revision))
         }
         Some("svg") => Err(Error::Parse(
             "SVG is an export format; use a .mappa or .md file as input".to_owned(),
@@ -49,6 +64,55 @@ pub fn load_path(path: &Path) -> Result<MindMap> {
             "the input file has no extension; use .mappa, .json, .md or .markdown".to_owned(),
         )),
     }
+}
+
+/// Returns the content revision of a file without parsing it.
+///
+/// The read is bounded to [`MAX_MAP_FILE_BYTES`] so a growing file cannot
+/// bypass the limit between the metadata check and the read.
+pub fn content_revision(path: &Path) -> Result<u64> {
+    read_bounded(path).map(|(_, revision)| revision)
+}
+
+/// Reads at most one byte beyond the limit, then rejects the file. The extra
+/// byte distinguishes an exact-limit file from one that grew during the read.
+fn read_bounded(path: &Path) -> Result<(Vec<u8>, u64)> {
+    let file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > MAX_MAP_FILE_BYTES {
+        return Err(Error::FileTooLarge {
+            size,
+            limit: MAX_MAP_FILE_BYTES,
+        });
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(MAX_MAP_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MAP_FILE_BYTES {
+        return Err(Error::FileTooLarge {
+            size: bytes.len() as u64,
+            limit: MAX_MAP_FILE_BYTES,
+        });
+    }
+    let revision = content_hash(&bytes);
+    Ok((bytes, revision))
+}
+
+/// Parses Markdown from the exact byte slice that was hashed by the caller.
+fn markdown_from_bytes(bytes: &[u8]) -> Result<MindMap> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| Error::Parse(format!("Markdown is not valid UTF-8: {error}")))?;
+    markdown::from_markdown(text)
+}
+
+/// FNV-1a over the loaded bytes. The revision only has to be stable for the
+/// lifetime of the process; it is never written to disk.
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
 }
 
 /// Saves a map, choosing the format from the file extension.
@@ -169,6 +233,92 @@ mod tests {
             Err(Error::FileTooLarge { size, limit })
                 if size == MAX_MAP_FILE_BYTES + 1 && limit == MAX_MAP_FILE_BYTES
         ));
+
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_load_revision_matches_the_loaded_bytes() {
+        let directory = temporary_directory("markdown-revision");
+        let path = directory.join("map.md");
+        fs::write(&path, "- Root\n  - Child\n").unwrap();
+
+        let (map, revision) = load_path_with_revision(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(revision, content_hash(&bytes));
+        assert_eq!(map.root.text, "Root");
+        assert_eq!(map.root.children[0].text, "Child");
+
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_parse_uses_the_exact_bytes_that_were_hashed() {
+        let bytes = b"- Root\n  - From bytes\n";
+        let revision = content_hash(bytes);
+
+        let map = markdown_from_bytes(bytes).unwrap();
+
+        assert_eq!(revision, content_hash(bytes));
+        assert_eq!(map.root.children[0].text, "From bytes");
+    }
+
+    #[test]
+    fn empty_markdown_is_rejected() {
+        let directory = temporary_directory("empty-markdown");
+        let path = directory.join("empty.md");
+        fs::write(&path, "").unwrap();
+
+        let error = load_path_with_revision(&path).unwrap_err();
+        assert!(
+            error.to_string().contains("outline is empty"),
+            "unexpected error: {error}"
+        );
+
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn invalid_utf8_markdown_is_rejected() {
+        let directory = temporary_directory("invalid-utf8");
+        let path = directory.join("invalid.md");
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+
+        let error = load_path_with_revision(&path).unwrap_err();
+        assert!(
+            error.to_string().contains("UTF-8"),
+            "unexpected error: {error}"
+        );
+
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn oversized_markdown_is_rejected_by_load_path_with_revision() {
+        let directory = temporary_directory("large-markdown");
+        let path = directory.join("large.md");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_MAP_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        assert!(matches!(
+            load_path_with_revision(&path),
+            Err(Error::FileTooLarge { size, limit })
+                if size == MAX_MAP_FILE_BYTES + 1 && limit == MAX_MAP_FILE_BYTES
+        ));
+
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn native_load_revision_is_the_document_modified_at() {
+        let directory = temporary_directory("native-revision");
+        let path = directory.join("map.mappa");
+        let map = MindMap::new("Native", "Root");
+        json::save(&path, &map).unwrap();
+
+        let (loaded, revision) = load_path_with_revision(&path).unwrap();
+        assert_eq!(revision, loaded.modified_at);
 
         fs::remove_dir_all(&directory).unwrap();
     }

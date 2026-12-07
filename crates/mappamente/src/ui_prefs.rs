@@ -5,9 +5,10 @@
 //! next to `.mappa` files.
 
 use std::fs;
-use std::path::PathBuf;
 
 use mappamente_core::theme::Palette;
+
+use crate::config::ConfigDir;
 
 /// View preferences persisted between sessions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,10 +32,10 @@ impl Default for UiPrefs {
 }
 
 impl UiPrefs {
-    /// Loads preferences, falling back to defaults on any error.
+    /// Loads preferences from `config`, falling back to defaults on any error.
     #[must_use]
-    pub fn load() -> Self {
-        let Some(path) = config_path() else {
+    pub fn load_in(config: Option<&ConfigDir>) -> Self {
+        let Some(path) = config.map(|dir| dir.file("ui.conf")) else {
             return Self::default();
         };
         let Ok(text) = fs::read_to_string(path) else {
@@ -61,10 +62,10 @@ impl UiPrefs {
         prefs
     }
 
-    /// Saves preferences. Filesystem errors are intentionally ignored: they
-    /// must never block the editor.
-    pub fn save(&self) {
-        let Some(path) = config_path() else {
+    /// Saves preferences to `config`. Filesystem errors are intentionally
+    /// ignored: they must never block the editor.
+    pub fn save_in(&self, config: Option<&ConfigDir>) {
+        let Some(path) = config.map(|dir| dir.file("ui.conf")) else {
             return;
         };
         if let Some(parent) = path.parent()
@@ -91,37 +92,44 @@ impl UiPrefs {
     }
 }
 
-/// Platform config directory shared by the small local UI files.
-pub(crate) fn config_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join("mappamente"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").map(|base| {
-            PathBuf::from(base)
-                .join("Library")
-                .join("Application Support")
-                .join("mappamente")
-        })
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|base| PathBuf::from(base).join(".config")))
-            .map(|base| base.join("mappamente"))
-    }
-}
-
-fn config_path() -> Option<PathBuf> {
-    config_dir().map(|dir| dir.join("ui.conf"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferences_round_trip_in_an_explicit_directory() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-prefs-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        let config = ConfigDir::new(&directory);
+        let prefs = UiPrefs {
+            theme: Some("ocean".to_owned()),
+            grid: false,
+            animations: false,
+        };
+
+        prefs.save_in(Some(&config));
+        let loaded = UiPrefs::load_in(Some(&config));
+
+        assert_eq!(loaded, prefs);
+        assert!(directory.join("ui.conf").is_file());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn missing_directory_falls_back_to_defaults() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-prefs-missing-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        let config = ConfigDir::new(&directory);
+        assert_eq!(UiPrefs::load_in(Some(&config)), UiPrefs::default());
+        assert!(!directory.exists());
+        assert_eq!(UiPrefs::load_in(None), UiPrefs::default());
+    }
 
     #[test]
     fn defaults_and_theme_resolution() {

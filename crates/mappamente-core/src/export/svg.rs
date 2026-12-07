@@ -13,6 +13,18 @@ use crate::layout::{Layout, LayoutOptions, Metrics};
 use crate::model::{LayoutKind, MindMap, Node};
 use crate::theme::{Palette, mix_hex, parse_hex, readable_text};
 
+/// Font stack shared by every exported label.
+///
+/// Export keeps this list in sync with the font database warm-up so the faces
+/// that the renderer will select are already resident in memory.
+pub const FONT_FAMILY_STACK: &str = "Inter, 'Segoe UI', system-ui, sans-serif";
+
+/// Named families from [`FONT_FAMILY_STACK`] that can exist in a font database.
+///
+/// Generic families (`sans-serif`, and the serif fallback added by usvg) are
+/// resolved through the database defaults instead.
+pub const FONT_FAMILY_NAMES: &[&str] = &["Inter", "Segoe UI", "system-ui"];
+
 /// Knobs for [`to_svg`].
 #[derive(Clone, Debug)]
 pub struct SvgOptions {
@@ -65,10 +77,7 @@ fn render(map: &MindMap, layout: &Layout, options: &SvgOptions) -> String {
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width:.1}" height="{height:.1}" viewBox="0 0 {width:.1} {height:.1}" role="img">"#
     );
     let _ = writeln!(svg, "<title>{}</title>", escape_xml(&map.title));
-    let _ = writeln!(
-        svg,
-        r##"<defs><filter id="mappamente-shadow" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#000000" flood-opacity="0.12"/></filter></defs>"##
-    );
+    // The canvas does not draw node shadows, so the export must not either.
     let _ = writeln!(
         svg,
         r#"<rect width="100%" height="100%" fill="{}"/>"#,
@@ -93,12 +102,14 @@ fn render(map: &MindMap, layout: &Layout, options: &SvgOptions) -> String {
         let stroke_width = (2.6 - 0.22 * node.depth as f32).max(1.1);
         let edge = branches
             .get(node.id.as_str())
-            .map_or(palette.edge, |branch| {
+            .map_or(branch_fills[0], |branch| {
                 branch_fills[*branch % branch_fills.len()]
             });
+        // Same depth-dependent alpha as `Tokens::edge_color` in the GUI.
+        let edge_alpha = (220u32).saturating_sub(node.depth * 16).clamp(110, 220);
         let _ = writeln!(
             svg,
-            r##"<path d="M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}" stroke="{edge}" stroke-opacity="0.82" stroke-width="{stroke_width:.1}"/>"##,
+            r##"<path d="M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}" stroke="{edge}" stroke-opacity="{edge_opacity:.3}" stroke-width="{stroke_width:.1}"/>"##,
             from.x + offset_x,
             from.y + offset_y,
             c1.x + offset_x,
@@ -107,6 +118,7 @@ fn render(map: &MindMap, layout: &Layout, options: &SvgOptions) -> String {
             c2.y + offset_y,
             to.x + offset_x,
             to.y + offset_y,
+            edge_opacity = edge_alpha as f32 / 255.0,
         );
     }
     let _ = writeln!(svg, "</g>");
@@ -152,7 +164,7 @@ fn render(map: &MindMap, layout: &Layout, options: &SvgOptions) -> String {
         let _ = writeln!(svg, "<g>");
         let _ = writeln!(
             svg,
-            r##"<rect x="{x:.1}" y="{y:.1}" width="{width:.1}" height="{height:.1}" rx="{radius:.1}" fill="{fill}" stroke="{stroke}" stroke-width="1" filter="url(#mappamente-shadow)"/>"##
+            r##"<rect x="{x:.1}" y="{y:.1}" width="{width:.1}" height="{height:.1}" rx="{radius:.1}" fill="{fill}" stroke="{stroke}" stroke-width="1"/>"##
         );
 
         let font_size = options.metrics.font_size;
@@ -164,9 +176,10 @@ fn render(map: &MindMap, layout: &Layout, options: &SvgOptions) -> String {
             let baseline = y + options.metrics.pad_y + (index as f32 + 0.78) * line_height;
             let _ = writeln!(
                 svg,
-                r#"<text x="{:.1}" y="{baseline:.1}" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="{font_size:.1}" fill="{text_color}" xml:space="preserve">{}</text>"#,
+                r#"<text x="{:.1}" y="{baseline:.1}" font-family="{font_family}" font-size="{font_size:.1}" fill="{text_color}" xml:space="preserve">{}</text>"#,
                 node.rect.x + offset_x + options.metrics.pad_x,
                 escape_xml(line),
+                font_family = FONT_FAMILY_STACK,
             );
         }
 
@@ -187,30 +200,26 @@ fn render(map: &MindMap, layout: &Layout, options: &SvgOptions) -> String {
 }
 
 fn index_nodes(map: &MindMap) -> HashMap<&str, &Node> {
-    fn walk<'a>(node: &'a Node, out: &mut HashMap<&'a str, &'a Node>) {
-        out.insert(node.id.as_str(), node);
-        for child in &node.children {
-            walk(child, out);
-        }
-    }
-
     let mut out = HashMap::with_capacity(map.node_count());
-    walk(&map.root, &mut out);
+    let mut stack = vec![&map.root];
+    while let Some(node) = stack.pop() {
+        out.insert(node.id.as_str(), node);
+        stack.extend(node.children.iter());
+    }
     out
 }
 
 fn branch_indices(map: &MindMap) -> HashMap<&str, usize> {
-    fn walk<'a>(node: &'a Node, branch: usize, out: &mut HashMap<&'a str, usize>) {
-        for child in &node.children {
-            out.insert(child.id.as_str(), branch);
-            walk(child, branch, out);
-        }
-    }
-
     let mut out = HashMap::with_capacity(map.node_count());
     for (branch, child) in map.root.children.iter().enumerate() {
         out.insert(child.id.as_str(), branch);
-        walk(child, branch, &mut out);
+        let mut stack = vec![child];
+        while let Some(node) = stack.pop() {
+            for descendant in &node.children {
+                out.insert(descendant.id.as_str(), branch);
+                stack.push(descendant);
+            }
+        }
     }
     out
 }
@@ -329,6 +338,77 @@ mod tests {
         let svg = to_svg(&map, &SvgOptions::default());
         assert!(roxmltree::Document::parse(&svg).is_ok());
         assert!(svg.contains("<rect"));
+    }
+
+    #[test]
+    fn background_uses_the_shared_palette() {
+        for name in Palette::NAMES {
+            let mut map = sample();
+            map.theme = name.to_owned();
+            let svg = to_svg(&map, &SvgOptions::default());
+            let background = Palette::by_name(name).background;
+            assert!(
+                svg.contains(&format!(
+                    "<rect width=\"100%\" height=\"100%\" fill=\"{background}\"/>"
+                )),
+                "{name}: missing shared background"
+            );
+        }
+    }
+
+    #[test]
+    fn export_has_no_shadow_the_canvas_does_not_draw() {
+        let svg = to_svg(&sample(), &SvgOptions::default());
+        assert!(!svg.contains("mappamente-shadow"));
+        assert!(!svg.contains("feDropShadow"));
+    }
+
+    #[test]
+    fn edge_opacity_tracks_node_depth() {
+        let mut map = MindMap::new("Edges", "Root");
+        map.theme = "light".to_owned();
+        let root = map.root.id.clone();
+        let child = map.add_child(&root, "Child").unwrap();
+        let grandchild = map.add_child(&child, "Grandchild").unwrap();
+        let svg = to_svg(&map, &SvgOptions::default());
+        let document = roxmltree::Document::parse(&svg).unwrap();
+        let mut opacities = Vec::new();
+        for node in document
+            .descendants()
+            .filter(|node| node.has_tag_name("path"))
+        {
+            let opacity = node
+                .attribute("stroke-opacity")
+                .expect("edge opacity")
+                .parse::<f32>()
+                .unwrap();
+            opacities.push(opacity);
+        }
+        assert_eq!(opacities.len(), 2);
+        assert!(
+            opacities[0] > opacities[1],
+            "deeper edges must be fainter: {opacities:?}"
+        );
+        let _ = grandchild;
+    }
+
+    #[test]
+    fn large_maps_export_valid_xml() {
+        let mut map = MindMap::new("Large", "Root");
+        map.set_layout(LayoutKind::Down);
+        let root = map.root.id.clone();
+        for index in 0..300 {
+            map.add_child(&root, format!("Node {index}")).unwrap();
+        }
+        let svg = to_svg(&map, &SvgOptions::default());
+        let document = roxmltree::Document::parse(&svg).expect("large SVG is well formed");
+        assert!(
+            document
+                .descendants()
+                .filter(|node| node.has_tag_name("text"))
+                .count()
+                >= 301
+        );
     }
 
     #[test]

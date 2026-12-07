@@ -7,7 +7,7 @@
 **Mind maps, charted.**
 
 [![CI](https://github.com/Marcu08/mappamente/actions/workflows/ci.yml/badge.svg)](https://github.com/Marcu08/mappamente/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.3.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue)](CHANGELOG.md)
 [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
@@ -18,7 +18,6 @@
 </p>
 <p align="center">
   <a href="docs/preview-dark.png">Dark theme</a> ·
-  <a href="docs/preview-ai.png">AI panel</a> ·
   <a href="docs/design.md">Design notes</a>
 </p>
 
@@ -27,9 +26,12 @@ name combines *mappa* (map) and *mente* (mind). It is built to stay small: a
 native window, no WebView, plain JSON files you can read and diff, and a CLI
 you can script. Editing, layout, themes and undo are local and instant.
 
-> **v0.3.0** adds the Home launcher with persistent recent documents, a
-> responsive layout, richer exports, safer AI edits and hardened persistence on
-> top of the 0.2.x reliability foundation. The `.mappa` schema stays at version 1.
+> **v0.4.0** hardens document replacement, AI previews and recovery on top of the
+> 0.3.0 Home launcher and export work. It adds explicit NewDocument and
+> ReplaceDocument AI modes, requires confirmation before any preview is applied,
+> preserves the file path through replacement, detects external changes while
+> the app is idle, and bounds provider response bodies. The `.mappa` schema stays
+> at version 1.
 
 ## Highlights
 
@@ -40,7 +42,7 @@ you can script. Editing, layout, themes and undo are local and instant.
 | **Your data** | `.mappa` is readable JSON with a schema version. Writes are atomic and validated; autosave and recovery snapshots protect recent work. |
 | **Interop, not lock-in** | Import Markdown outlines; export Markdown, standalone SVG, PDF and JPEG with four themes. |
 | **Agent-ready** | A stdio MCP server exposes reading and editing to Claude Desktop, Claude Code and other MCP clients; the GUI watches and reloads external edits. |
-| **AI assistant** | A built-in panel edits the live canvas through OpenAI, Anthropic, OpenCode and other providers; every turn is one undo step. |
+| **AI assistant** | A built-in panel edits the live canvas through OpenAI, Anthropic, OpenCode and other providers. Every change is previewed first; Edit turns are one undo step, while NewDocument and ReplaceDocument are explicit document-level operations. |
 | **Calm chrome** | Floating icon toolbar, branch-coloured curved connectors, adaptive dot grid and a minimal status line. Short transitions can be disabled. |
 | **Small by design** | Native `egui` canvas, no WebView, no Electron, no background services. |
 | **Open source** | MIT OR Apache-2.0, no telemetry, no account. |
@@ -64,13 +66,13 @@ the editing model:
 - the status line shows only file state, zoom and node count;
 - the theme follows the OS for new/welcome maps, while a manual choice, grid and
   motion settings persist in the user config directory, never next to maps;
-- SVG, PDF and JPEG exports reuse the same branch palette, text contrast and pill geometry. Use the toolbar export icon; PDF keeps vectors and selectable text and splits large maps into readable A3 pages, JPEG is rendered at 2× for crisp labels.
+- SVG, PDF and JPEG exports reuse the same branch palette, text contrast and pill geometry. Use the toolbar export icon; PDF keeps vectors and selectable text and splits large maps into readable A3 pages (maximum 32), JPEG is rendered at 2× for crisp labels. If a map's geometry cannot be represented as a readable PDF within the page limit, the export fails explicitly and leaves any previous PDF untouched instead of writing an empty-looking file.
 
 See [docs/design.md](docs/design.md) for the rationale and token values.
 
 ## Quick start
 
-### Windows shortcut (no terminal)
+### Windows shortcut from the source tree (no terminal)
 
 From the repository root:
 
@@ -108,6 +110,35 @@ Portable launch:
 
 The first release build takes a few minutes because eframe/egui are compiled
 from source; incremental builds are much faster.
+
+### Platforms and source builds
+
+Mappamente targets Windows x64, Linux x64 and macOS (arm64). Minimum Rust is
+**1.95**; `Cargo.lock` is committed and all CI commands use `--locked`. Windows
+builds and tests were verified locally. Linux tests, build and packaging were
+verified on Ubuntu 26.04.1 in WSL2; the GUI was started only with WSLg software
+rendering, not with hardware acceleration. macOS was not verified. CI is
+configured to produce a ZIP (Windows/macOS) or tar.gz (Linux) with a SHA-256
+checksum for each platform; the GitHub workflow has not yet run on this
+candidate because nothing was pushed, and it does not publish Releases or tags.
+
+See [docs/BUILDING.md](docs/BUILDING.md) for Linux system dependencies, build
+commands, font fallback notes and macOS signing limitations. macOS archives
+contain a raw executable, not a signed `.app` bundle.
+
+### Packaged Windows archive
+
+The Windows archive contains `mappamente-desktop.exe` (desktop, with the
+application icon embedded), `mappamente.exe` (CLI), `mappamente-mcp.exe`, the
+`assets/mappamente.ico` icon, the linked `docs/` files, README, CHANGELOG and
+both licenses. The Linux/macOS
+archives contain `mappamente-desktop`, `mappamente`, `mappamente-mcp` and the
+same documentation and licenses. The helper scripts under `scripts/` are
+source-tree tools and are not part of the binary archives.
+
+The Windows executables require the Microsoft Visual C++ 2015-2022
+Redistributable (x64); `VCRUNTIME140.dll` and the UCRT are not bundled. A clean
+Windows installation without that runtime was not tested in this environment.
 
 ### Keyboard
 
@@ -153,6 +184,18 @@ More in [docs/cli.md](docs/cli.md).
 
 ## Persistence and synchronization
 
+### Opening, saving and Save As
+
+Open a `.mappa`/`.json` file from the toolbar, the Home screen, the command line
+or by dropping it on the window. Save writes to the current path; Save As lets
+you choose a new native `.mappa` path. A successful Save As makes the new path
+current and updates the recent list; cancel it or let it fail and the previous
+path, document and recent entry remain unchanged. Saving checks the revision
+recorded when the file was opened, so a file changed by another process is not
+silently overwritten. Document-level AI operations use the same rule: a dirty
+document is saved before NewDocument/ReplaceDocument, and a cancelled or failed
+save aborts the switch.
+
 ### Autosave and crash recovery
 
 The editor autosaves a dirty document a few seconds after the last edit. You can
@@ -164,7 +207,10 @@ While a document is dirty, Mappamente writes a recovery snapshot next to the
 original file (`.{name}.mappamente-recovery`). If the app crashes or is killed,
 the next time you open that file you will be asked whether to restore the
 snapshot. Recovery is never applied silently: if the saved file is already
-newer, the recovery file is ignored.
+newer, the recovery file is ignored. A restored document stays dirty and
+autosave is suspended until you explicitly save it; if the file changed while
+the recovery prompt was open, that change is reported as a conflict rather than
+being overwritten.
 
 ### Recent documents
 
@@ -185,10 +231,14 @@ tool:
 - when your local copy has no unsaved changes, the GUI reloads the file
   automatically and shows a status message;
 - when you have unsaved changes, a dialog asks whether to reload the external
-  version or keep yours.
+  version, keep yours, or save yours under a new name.
 
-Deleted or renamed files are reported in the status line so you can save your
-local copy under a new name if needed.
+Choosing **Keep local** leaves the document dirty and records the external
+revision; later saves show the conflict again instead of silently overwriting
+the other file. Delete or rename events for a file that still exists (the
+normal atomic-save rename sequence) are treated as content changes, not as a
+deletion. A genuinely missing file is reported in the status line so you can
+save your local copy under a new name.
 
 ### Concurrent edits and conflicts
 
@@ -310,13 +360,28 @@ files to 5 MiB.
 Click **AI** in the toolbar to open the assistant panel. Ask it to create a
 branch, reorganise the map, rename nodes or summarise the current structure.
 The current map is sent as an outline with stable node ids; the model returns a
-short reply and a JSON list of actions. The app applies the whole list as one
-undoable transaction and repaints the canvas immediately, so **Ctrl+Z** undoes
-the entire AI turn.
+short reply and a JSON list of actions. The app shows the proposed changes first:
+nothing is applied until you press the confirmation button. «Rifiuta» closes the
+preview and leaves the document unchanged. Plans that delete nodes are marked
+as destructive before confirmation.
+
+The three modes have different semantics:
+
+- **Modifica** (Edit) applies the preview to the live document as one undoable
+  transaction; **Ctrl+Z** undoes the entire AI turn.
+- **Nuovo documento** (NewDocument) generates a separate new document from a
+  blank base. The current document is saved first if it is dirty, and remains
+  untouched on disk until you choose to save the generated document.
+- **Sostituisci** (ReplaceDocument) generates a complete replacement based on a
+  blank base, but keeps the current file path and watcher. The replacement stays
+  dirty and autosave is suspended until you explicitly Save or Save As; an
+  external change to the file is treated as a conflict.
 
 The response is applied when it is complete; there is no token-by-token
 streaming yet. A turn can add nodes and subtrees, update text/notes/colors/
 collapsed state, move or delete branches, and change layout, title or theme.
+When a document-level mode replaces the editor history, the previous document's
+undo history is no longer active.
 
 ### Providers
 
@@ -392,8 +457,12 @@ to launch the URL or open the local file with the system default app, and
   `.mappa` files or logs.
 - **Context limit:** maps whose outline exceeds 120,000 characters are refused
   rather than truncated silently. Text/notes are capped at 10,000 characters.
-- **Undo:** one AI turn is one undo step. Manual positions and cross-links are
-  not exposed by the action protocol yet.
+- **Response limit:** provider response bodies are capped at 8 MiB, including
+  responses without a usable `Content-Length`; an oversized response becomes an
+  error and cannot leave a partial preview.
+- **Undo:** an Edit turn is one undo step. NewDocument and ReplaceDocument start
+  a new document history. Manual positions and cross-links are not exposed by
+  the action protocol yet.
 
 ## What works today
 
@@ -410,15 +479,18 @@ to launch the URL or open the local file with the system default app, and
   concurrency and tool-level errors.
 - **AI:** side panel with OpenAI, Anthropic, OpenCode Console/Go/local, OpenRouter,
   Groq, DeepSeek, Mistral, Gemini, xAI, Ollama, LM Studio and custom endpoints;
-  OS keyring storage; live JSON actions in one undo step.
+  OS keyring storage; preview-confirmed Edit, NewDocument and ReplaceDocument.
 - **Formats:** native `.mappa`/`.json`, Markdown outlines, SVG, PDF and JPEG with the shared
-  branch palette.
-- **Engineering:** CI for Linux/Windows/macOS, `clippy -D warnings`, rustdoc
-  clean, dual license.
+  branch palette. PDF uses selectable vector text and tiles large maps onto A3
+  pages, up to 32 pages; unreadable extreme geometry fails explicitly instead of
+  producing an empty document. JPEG is capped at 16,384 px per side and
+  64,000,000 pixels total.
+- **Engineering:** CI matrix for Linux/Windows/macOS, `clippy -D warnings`,
+  rustdoc clean, dual license.
 
 Not implemented yet: node notes/colors UI, collapse toggle in the canvas,
-OPML/FreeMind, PNG/PDF and provider-native tool calling. See the
-[roadmap](#roadmap).
+OPML/FreeMind, PNG export and provider-native tool calling. PDF export is
+implemented. See the [roadmap](#roadmap).
 
 ## File format
 
@@ -499,9 +571,11 @@ console window on Windows release builds.
 
 The MCP server is a separate binary that writes files atomically while holding
 an advisory file lock; the GUI watches the open file and reloads or warns about
-external changes. The AI panel uses `mappamente-ai` to call the selected provider
-and applies the returned action plan through the same `Editor`, so the canvas,
-undo history and dirty tracking stay consistent.
+external changes. The AI panel uses `mappamente-ai` to call the selected provider,
+validates the returned plan and shows a preview. Edit applies the plan through
+the same `Editor`, so the canvas, undo history and dirty tracking stay
+consistent; NewDocument and ReplaceDocument install a new confirmed document
+and start a fresh editor history.
 
 ## Roadmap
 
@@ -510,10 +584,14 @@ undo history and dirty tracking stay consistent.
 | 1 | Core model, JSON, layout, undo, CI, licenses | Done |
 | 2 | CLI, Markdown, SVG, preview window, shortcut | Done |
 | 3 | Editing canvas: inline edit, add/delete, drag/reparent, save, undo | Done |
-| 4 | OPML / FreeMind, PNG export | Planned |
+| 4 | OPML / FreeMind, PNG export | Planned; PDF and JPEG export are available |
 | 5 | MCP server, live reload, client setup | Done |
 | 6 | AI panel with provider selection, keyring and live edits | Done |
-| 7 | Installer, file associations, packaging | Planned |
+| 7 | Installer, file associations, packaging | Partial: associations and packaging done; installer planned |
+
+PDF/JPEG export, per-user `.mappa` associations and CI packaging are available
+in 0.4.0. OPML/FreeMind, PNG export, a full installer and signing remain future
+work.
 
 ## Development
 

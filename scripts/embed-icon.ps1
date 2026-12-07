@@ -125,4 +125,82 @@ if (-not [MappamenteResourceUpdate]::EndUpdateResource($update, $false)) {
     throw "EndUpdateResource failed for $exePath (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
 }
 
-Write-Host "Embedded $($images.Count) icon image(s) into $exePath"
+# Re-open the PE and prove that the resource directory contains both RT_ICON
+# and RT_GROUP_ICON. EndUpdateResource can fail silently for some malformed
+# inputs, and a package without an icon must not be produced.
+function Get-PeResourceTypes {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $peBytes = [IO.File]::ReadAllBytes($Path)
+    if ($peBytes.Length -lt 0x40) {
+        throw "PE file is too small: $Path"
+    }
+    $peOffset = [BitConverter]::ToInt32($peBytes, 0x3C)
+    if ($peOffset -lt 0 -or ($peOffset + 0x18) -gt $peBytes.Length) {
+        throw "Invalid PE header offset: $Path"
+    }
+    if ([BitConverter]::ToUInt32($peBytes, $peOffset) -ne 0x00004550) {
+        throw "Invalid PE signature: $Path"
+    }
+
+    $coff = $peOffset + 4
+    $sectionCount = [BitConverter]::ToUInt16($peBytes, $coff + 2)
+    $optionalSize = [BitConverter]::ToUInt16($peBytes, $coff + 16)
+    $optional = $coff + 20
+    $magic = [BitConverter]::ToUInt16($peBytes, $optional)
+    if ($magic -eq 0x20B) {
+        $dataDirectory = $optional + 112
+    }
+    elseif ($magic -eq 0x10B) {
+        $dataDirectory = $optional + 96
+    }
+    else {
+        throw "Unsupported PE optional header: $Path"
+    }
+
+    $resourceRva = [BitConverter]::ToUInt32($peBytes, $dataDirectory + 16)
+    $resourceSize = [BitConverter]::ToUInt32($peBytes, $dataDirectory + 20)
+    if ($resourceRva -eq 0 -or $resourceSize -eq 0) {
+        return @()
+    }
+
+    $sectionTable = $optional + $optionalSize
+    $resourceOffset = -1
+    for ($index = 0; $index -lt $sectionCount; $index++) {
+        $section = $sectionTable + 40 * $index
+        $virtualSize = [BitConverter]::ToUInt32($peBytes, $section + 8)
+        $virtualAddress = [BitConverter]::ToUInt32($peBytes, $section + 12)
+        $rawSize = [BitConverter]::ToUInt32($peBytes, $section + 16)
+        $rawPointer = [BitConverter]::ToUInt32($peBytes, $section + 20)
+        $span = [Math]::Max($virtualSize, $rawSize)
+        if ($resourceRva -ge $virtualAddress -and $resourceRva -lt ($virtualAddress + $span)) {
+            $resourceOffset = $rawPointer + ($resourceRva - $virtualAddress)
+            break
+        }
+    }
+    if ($resourceOffset -lt 0 -or ($resourceOffset + 16) -gt $peBytes.Length) {
+        throw "Cannot map the PE resource directory: $Path"
+    }
+
+    $named = [BitConverter]::ToUInt16($peBytes, $resourceOffset + 12)
+    $ids = [BitConverter]::ToUInt16($peBytes, $resourceOffset + 14)
+    $types = @()
+    for ($index = 0; $index -lt ($named + $ids); $index++) {
+        $entry = $resourceOffset + 16 + 8 * $index
+        if (($entry + 8) -gt $peBytes.Length) {
+            throw "Truncated PE resource directory: $Path"
+        }
+        $name = [BitConverter]::ToUInt32($peBytes, $entry)
+        if (($name -band 0x80000000) -eq 0) {
+            $types += [int]$name
+        }
+    }
+    return $types
+}
+
+$resourceTypes = @(Get-PeResourceTypes -Path $exePath)
+if (-not ($resourceTypes -contains 3) -or -not ($resourceTypes -contains 14)) {
+    throw "Icon resources missing after update in ${exePath}: [$($resourceTypes -join ', ')]"
+}
+
+Write-Host "Embedded and verified RT_ICON/RT_GROUP_ICON ($($images.Count) image(s)) in $exePath"

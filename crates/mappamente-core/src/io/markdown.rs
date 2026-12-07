@@ -29,7 +29,8 @@ pub fn to_markdown(map: &MindMap) -> String {
         out.push_str("\n\n");
     }
 
-    fn walk(node: &Node, depth: usize, out: &mut String) {
+    let mut stack = vec![(&map.root, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
         for _ in 0..depth {
             out.push_str("  ");
         }
@@ -40,12 +41,8 @@ pub fn to_markdown(map: &MindMap) -> String {
             out.push_str(&text);
         }
         out.push('\n');
-        for child in &node.children {
-            walk(child, depth + 1, out);
-        }
+        stack.extend(node.children.iter().rev().map(|child| (child, depth + 1)));
     }
-
-    walk(&map.root, 0, &mut out);
     while out.ends_with('\n') {
         out.pop();
     }
@@ -160,7 +157,7 @@ pub fn insert_markdown_children(
     index: usize,
     markdown: &str,
 ) -> Result<Vec<NodeId>> {
-    let parsed = from_markdown(markdown)?;
+    let mut parsed = from_markdown(markdown)?;
     if map.find(parent_id).is_none() {
         return Err(Error::NodeNotFound(parent_id.to_owned()));
     }
@@ -168,7 +165,7 @@ pub fn insert_markdown_children(
     let nodes = if parsed.root.children.is_empty() {
         vec![parsed.root]
     } else {
-        parsed.root.children
+        std::mem::take(&mut parsed.root.children)
     };
 
     let mut ids = Vec::with_capacity(nodes.len());

@@ -29,6 +29,13 @@ pub struct Recovery {
     pub original_path: PathBuf,
     /// `modified_at` of the document when the recovery snapshot was taken.
     pub saved_modified_at: u64,
+    /// Content revision of the original source captured by the caller.
+    ///
+    /// Markdown outlines have a content-hash revision instead of a reliable
+    /// `modified_at`. Snapshots without this value are native or unverifiable;
+    /// unverifiable Markdown snapshots are never offered for restoration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<u64>,
     /// Unix timestamp in milliseconds when the recovery file was written.
     pub recovered_at: u64,
     /// The recovered document.
@@ -46,6 +53,13 @@ pub struct RecoveryCandidate {
     pub map: MindMap,
     /// `modified_at` recorded in the recovery file.
     pub saved_modified_at: u64,
+    /// Revision of the original native file when this candidate was read.
+    /// `None` means the file was missing at that time or the source is a
+    /// Markdown outline, whose revision is stored in [`Self::source_revision`].
+    pub disk_modified_at: Option<u64>,
+    /// Content revision of the Markdown source captured in the recovery.
+    /// `None` for native documents and unverifiable snapshots.
+    pub source_revision: Option<u64>,
     /// When the recovery file was written.
     pub recovered_at: u64,
 }
@@ -61,47 +75,75 @@ pub fn recovery_path(path: &Path) -> PathBuf {
     parent.join(format!(".{name}.mappamente-recovery"))
 }
 
-/// Writes a recovery snapshot for `path`.
+/// Writes a recovery snapshot for `path` without a source revision.
 ///
-/// The recovery file is removed if `map` matches the currently saved file
-/// exactly (no unsaved changes), so recovery files do not accumulate needlessly.
+/// This preserves the native format and is suitable for `.mappa` documents.
+/// Markdown callers should use [`write_recovery_with_source_revision`], because
+/// a Markdown snapshot without its source content revision cannot be verified
+/// and will not be offered by [`read_recovery`].
 pub fn write_recovery(path: &Path, map: &MindMap) -> Result<()> {
+    write_recovery_with_source_revision(path, map, None)
+}
+
+/// Writes a recovery snapshot together with the revision of the source it was
+/// based on.
+///
+/// For Markdown the revision must be the content hash of the source at the
+/// time the in-memory document was based on it. For native documents callers
+/// pass `None`; native recovery keeps using `saved_modified_at`.
+pub fn write_recovery_with_source_revision(
+    path: &Path,
+    map: &MindMap,
+    source_revision: Option<u64>,
+) -> Result<()> {
     let recovery = recovery_path(path);
     let candidate = Recovery {
         version: RECOVERY_VERSION,
         original_path: path.to_path_buf(),
         saved_modified_at: map.modified_at,
+        source_revision,
         recovered_at: crate::model::now_ms(),
         map: map.clone(),
     };
-    let text = serde_json::to_string_pretty(&candidate)?;
+    let text = json::to_string_deep(&candidate)?;
     json::write_atomic(&recovery, text.as_bytes())
 }
 
-/// Reads and validates a recovery file if one exists and is newer than the
-/// saved document.
+/// Reads and validates a recovery file.
 ///
-/// Returns `Ok(None)` when no recovery file exists, when it is malformed, or
-/// when it is not newer than the saved file. Errors are returned for I/O
-/// failures that prevent reading an existing file.
+/// Native snapshots are offered only when `saved_modified_at` is newer than
+/// the saved file. Markdown snapshots are offered only when their recorded
+/// source content revision matches the current source; a missing source is
+/// accepted because the snapshot may be the only remaining copy. Malformed or
+/// unverifiable snapshots return `Ok(None)`.
 pub fn read_recovery(path: &Path) -> Result<Option<RecoveryCandidate>> {
     let recovery = recovery_path(path);
     if !recovery.exists() {
         return Ok(None);
     }
 
-    // Read the saved file revision first, under the shared advisory lock, so a
-    // concurrent writer cannot change it between this read and the recovery
-    // comparison. If the file is missing or unreadable, any recovery is
-    // considered newer.
-    let saved_modified_at = if path.exists() {
+    let markdown = is_markdown_path(path);
+    // Native uses the saved `modified_at`, read under the shared advisory lock.
+    // Markdown is validated by its content revision after the envelope is
+    // parsed. A missing native file is treated as zero by the historical code.
+    let saved_modified_at = if !markdown && path.exists() {
         json::modified_at(path).unwrap_or(0)
     } else {
         0
     };
+    let disk_modified_at = if !markdown && path.exists() {
+        Some(saved_modified_at)
+    } else {
+        None
+    };
 
+    // A recovery snapshot embeds a full document: apply the same size bound as
+    // the native format before reading it into memory.
+    crate::io::ensure_file_size(&recovery)?;
     let text = fs::read_to_string(&recovery)?;
-    let candidate: Recovery = match serde_json::from_str(&text) {
+    // Deep documents are valid here too, so use the heap-backed deserializer
+    // instead of serde_json's default 128-level recursion limit.
+    let candidate: Recovery = match json::from_str_deep(&text) {
         Ok(value) => value,
         Err(_) => return Ok(None),
     };
@@ -113,7 +155,20 @@ pub fn read_recovery(path: &Path) -> Result<Option<RecoveryCandidate>> {
     }
     candidate.map.validate()?;
 
-    if candidate.saved_modified_at <= saved_modified_at {
+    if markdown {
+        let Some(snapshot_revision) = candidate.source_revision else {
+            // A Markdown snapshot without a content revision cannot be proven
+            // current. Ignoring it avoids presenting stale content as newer.
+            return Ok(None);
+        };
+        match crate::io::content_revision(path) {
+            Ok(current) if current == snapshot_revision => {}
+            Ok(_) => return Ok(None),
+            Err(crate::error::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            }
+            Err(_) => return Ok(None),
+        }
+    } else if candidate.saved_modified_at <= saved_modified_at {
         return Ok(None);
     }
 
@@ -122,8 +177,17 @@ pub fn read_recovery(path: &Path) -> Result<Option<RecoveryCandidate>> {
         original_path: path.to_path_buf(),
         map: candidate.map,
         saved_modified_at: candidate.saved_modified_at,
+        disk_modified_at,
+        source_revision: candidate.source_revision,
         recovered_at: candidate.recovered_at,
     }))
+}
+
+fn is_markdown_path(path: &Path) -> bool {
+    matches!(
+        crate::io::extension(path).as_deref(),
+        Some("md" | "markdown")
+    )
 }
 
 /// Removes the recovery file for `path`, if any.
@@ -182,6 +246,7 @@ mod tests {
             .expect("recovery should exist");
         assert_eq!(candidate.map, edited);
         assert_eq!(candidate.saved_modified_at, edited.modified_at);
+        assert_eq!(candidate.source_revision, None);
 
         cleanup_recovery(&path).unwrap();
         assert!(read_recovery(&path).unwrap().is_none());
@@ -269,6 +334,104 @@ mod tests {
         assert!(read_recovery(&path).unwrap().is_none());
 
         fs::write(&recovery, r#"{"version": 99}"#).unwrap();
+        assert!(read_recovery(&path).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_with_trailing_data_is_ignored() {
+        let dir = temp_dir("trailing");
+        let path = dir.join("map.mappa");
+        let mut map = MindMap::new("Test", "Root");
+        map.add_child(&map.root.id.clone(), "Child").unwrap();
+        json::save(&path, &map).unwrap();
+
+        let mut edited = map.clone();
+        edited
+            .edit(|draft| {
+                draft.title = "Changed".to_owned();
+                Ok(())
+            })
+            .unwrap();
+        write_recovery(&path, &edited).unwrap();
+
+        let recovery = recovery_path(&path);
+        let text = fs::read_to_string(&recovery).unwrap();
+        fs::write(&recovery, format!("{text} garbage")).unwrap();
+
+        // The public API must not expose a snapshot whose JSON has trailing data.
+        assert!(read_recovery(&path).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_recovery_is_offered_when_source_revision_matches() {
+        let dir = temp_dir("markdown-current");
+        let path = dir.join("map.md");
+        fs::write(&path, "- Root\n  - Child\n").unwrap();
+        let source_revision = crate::io::content_revision(&path).unwrap();
+        let recovered = MindMap::new("Recovered", "Root");
+
+        write_recovery_with_source_revision(&path, &recovered, Some(source_revision)).unwrap();
+
+        let candidate = read_recovery(&path)
+            .unwrap()
+            .expect("the unchanged Markdown source should accept the snapshot");
+        assert_eq!(candidate.map, recovered);
+        assert_eq!(candidate.source_revision, Some(source_revision));
+        assert_eq!(candidate.disk_modified_at, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_recovery_is_ignored_after_source_changes() {
+        let dir = temp_dir("markdown-changed");
+        let path = dir.join("map.md");
+        fs::write(&path, "- Root\n  - Original\n").unwrap();
+        let source_revision = crate::io::content_revision(&path).unwrap();
+        let recovered = MindMap::new("Recovered", "Root");
+
+        write_recovery_with_source_revision(&path, &recovered, Some(source_revision)).unwrap();
+        fs::write(&path, "- Root\n  - Changed externally\n").unwrap();
+
+        assert!(read_recovery(&path).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_recovery_is_offered_when_the_source_is_missing() {
+        let dir = temp_dir("markdown-missing");
+        let path = dir.join("map.md");
+        fs::write(&path, "- Root\n  - Original\n").unwrap();
+        let source_revision = crate::io::content_revision(&path).unwrap();
+        let recovered = MindMap::new("Recovered", "Root");
+
+        write_recovery_with_source_revision(&path, &recovered, Some(source_revision)).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let candidate = read_recovery(&path)
+            .unwrap()
+            .expect("a missing source must not discard the recovery");
+        assert_eq!(candidate.source_revision, Some(source_revision));
+        assert_eq!(candidate.disk_modified_at, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_recovery_without_source_revision_is_ignored() {
+        let dir = temp_dir("markdown-unverifiable");
+        let path = dir.join("map.md");
+        fs::write(&path, "- Root\n  - Child\n").unwrap();
+        let recovered = MindMap::new("Recovered", "Root");
+
+        // The old two-argument writer leaves the Markdown revision unknown.
+        write_recovery(&path, &recovered).unwrap();
+
         assert!(read_recovery(&path).unwrap().is_none());
 
         let _ = fs::remove_dir_all(&dir);

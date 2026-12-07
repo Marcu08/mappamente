@@ -13,13 +13,11 @@ use std::path::{Component, Path, PathBuf};
 use mappamente_core::io::{self, json, lock::FileLock, markdown};
 use mappamente_core::{Error as CoreError, LayoutKind, MindMap};
 
+// Domain limits live in the core so the MCP server and the AI protocol cannot
+// drift apart. Re-exported to preserve the public MCP API.
+pub use mappamente_core::{MAX_MARKDOWN_CHARS, MAX_TEXT_CHARS};
+
 use crate::error::StoreError;
-
-/// Maximum length of a node label or note, in Unicode scalar values.
-pub const MAX_TEXT_CHARS: usize = 10_000;
-
-/// Maximum length of a Markdown outline accepted by the insertion tool.
-pub const MAX_MARKDOWN_CHARS: usize = 100_000;
 
 const MAP_EXTENSIONS: &[&str] = &["mappa", "json"];
 const MAP_EXTENSIONS_LABEL: &str = ".mappa or .json";
@@ -394,7 +392,7 @@ impl MapStore {
         let target = node_id.to_owned();
         self.mutate(name, expected_modified_at, |map| {
             let removed = map.remove(&target)?;
-            Ok(vec![removed.id])
+            Ok(vec![removed.id.clone()])
         })
     }
 
@@ -533,17 +531,10 @@ impl MapStore {
     }
 }
 
-/// Parses a layout name from a tool argument.
+/// Parses a layout name from a tool argument, using the core definition.
 pub fn parse_layout(value: &str) -> Result<LayoutKind, StoreError> {
-    match value.to_ascii_lowercase().as_str() {
-        "tree" | "bilateral" => Ok(LayoutKind::Tree),
-        "radial" => Ok(LayoutKind::Radial),
-        "logical" => Ok(LayoutKind::Logical),
-        "down" | "vertical" | "top-down" | "topdown" | "downtree" | "down_tree" => {
-            Ok(LayoutKind::Down)
-        }
-        other => Err(StoreError::InvalidLayout(other.to_owned())),
-    }
+    let lowered = value.to_ascii_lowercase();
+    LayoutKind::parse(&lowered).ok_or(StoreError::InvalidLayout(lowered))
 }
 
 fn check_modified_at(map: &MindMap, expected: Option<u64>) -> Result<(), StoreError> {
@@ -661,6 +652,12 @@ mod tests {
     use mappamente_core::Error as CoreError;
 
     use super::*;
+
+    #[test]
+    fn limits_match_the_core_definitions() {
+        assert_eq!(MAX_TEXT_CHARS, mappamente_core::MAX_TEXT_CHARS);
+        assert_eq!(MAX_MARKDOWN_CHARS, mappamente_core::MAX_MARKDOWN_CHARS);
+    }
 
     struct TempDir {
         path: PathBuf,

@@ -59,9 +59,10 @@ mappamente render <INPUT> <OUTPUT.svg> [--layout ...] [--theme dark|light|paper|
              [--margin <PIXELS>] [--force]
 ```
 
-Produces a standalone SVG with background, rounded nodes, soft shadows, curved
-edges and wrapped labels. `.svg` is appended when missing. The renderer uses
-the same layout and palettes as the editor.
+Produces a standalone SVG with background, rounded nodes, curved edges and
+wrapped labels. `.svg` is appended when missing. The renderer uses the same
+layout and palettes as the editor; node shadows are intentionally not drawn,
+matching the canvas.
 
 ```powershell
 mappamente render docs/demo.mappa docs/screenshot.svg --theme light --layout tree

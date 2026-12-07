@@ -2,6 +2,93 @@
 
 All notable changes to Mappamente are documented here.
 
+## [0.4.0] - 2026-12-03
+
+### Added
+
+- **AI document modes**: the assistant panel now distinguishes **Modifica**
+  (incremental preview applied to the live document), **Nuovo documento**
+  (generate an independent document from a blank base) and **Sostituisci**
+  (generate a replacement while preserving the current path). All three modes
+  require an explicit preview confirmation.
+- **Safer replacement lifecycle**: ReplaceDocument keeps the original path,
+  watcher and revision tracking, leaves the new content dirty, and suspends
+  autosave until an explicit Save/Save As.
+- **Preview safety**: document previews carry the source-document snapshot;
+  edits, undo/redo or a save/reload make the preview stale and its confirmation
+  is rejected.
+- **PDF end-to-end coverage** for a real 2340×1212 drawing and explicit
+  fail-closed behaviour when extreme geometry cannot be rendered at a readable
+  scale within the page limit.
+- **AI response size limit**: provider chat and model-list bodies are capped at
+  8 MiB with an explicit error, independent of `Content-Length`.
+- **Recovery revision tracking**: a recovered document records the disk
+  revision it was based on, stays dirty, and does not autosave over a file that
+  changed while the recovery prompt was open.
+- **Idle external-change detection**: a slow heartbeat runs the existing
+  watcher/revision poll while a document is open, so an external edit is
+  surfaced without requiring mouse or keyboard input.
+- **Responsive AI panel and toolbar**: provider form and transcript share one
+  scroll area; the composer remains fixed; the toolbar wraps at the minimum
+  window size instead of painting over the AI panel.
+
+### Changed
+
+- Release identity is **0.4.0** across the workspace; the README and this
+  changelog describe the implemented 0.4.0 behaviour.
+- AI previews are always confirmed explicitly. Edit remains one undoable step;
+  NewDocument and ReplaceDocument are document-level operations that start a
+  fresh editor history.
+- Atomic external saves are treated as content changes when the target still
+  exists, avoiding a spurious "deleted or renamed" message during a rename.
+- The lockfile updates the yanked `pin-project-lite` 0.2.18 to 0.2.19 and moves
+  the workspace package versions to 0.4.0. It records new deep-JSON runtime
+  support (`serde_stacker` with its `stacker`/`psm` chain and the `serde_json`
+  `unbounded_depth` feature) and the benchmark-only `criterion` stack
+  (`plotters`, `rayon`, `tinytemplate`, ...). No other existing runtime
+  dependency was upgraded. The remaining `cargo audit` warnings are transitive
+  unmaintained crates with no fixed upgrade available.
+- The Windows archive contract now includes the desktop app, CLI, MCP server,
+  the shipped icon and an icon embedded in `mappamente-desktop.exe` before
+  archiving, plus the linked documentation paths; source-tree helper scripts
+  are excluded. Packaging fails if the PE icon resources are missing. Windows
+  archives document the Microsoft Visual C++ runtime requirement separately
+  from the bundled files.
+- Windows was verified locally. Linux tests, build and packaging were verified
+  on Ubuntu 26.04.1 in WSL2 (GUI only with software rendering); macOS was not
+  verified. The GitHub Actions workflow has not run on this candidate because
+  no push was performed.
+
+### Fixed
+
+- PDF export no longer produces apparently valid but empty/illegible documents
+  for unrepresentable geometry; a failed export leaves the previous PDF intact.
+- NewDocument no longer discards a dirty document: the normal Save/Save As path
+  runs first, and cancellation or failure aborts the document switch.
+- ReplaceDocument no longer loses the path or silently overwrites an externally
+  modified file.
+- Stale document previews can no longer be applied after the source changes.
+- Export worker panics become a user-visible error with a repaint instead of
+  leaving the UI in `Running`.
+- Recovery no longer shows an immediate false external conflict or autosaves
+  the recovered content before the user reviews it.
+- The AI panel no longer clips provider fields or preview confirmation buttons
+  at 1000×600/125% and 720×480; the toolbar no longer overlaps the panel.
+- AI responses over the size limit produce an error and no preview.
+- Markdown load and reload hash and parse the same bytes, so the recorded
+  revision always describes the loaded document. A 30-second forced hash also
+  covers changes that preserve size and timestamp when the watcher misses an
+  event.
+
+### Security
+
+- Provider response bodies are limited to 8 MiB even when `Content-Length` is
+  missing, chunked or incorrect; reading stops at the limit.
+- API keys remain in the OS credential store or environment and are never
+  written to map files or logs.
+- CI pins every external GitHub Action to a verified commit SHA and checkout
+  does not persist credentials.
+
 ## [0.3.0] - 2026-11-29
 
 ### Added
@@ -205,6 +292,7 @@ First public version.
 - Windows binaries are the only pre-built release artifacts; other platforms
   build from source.
 
+[0.4.0]: https://github.com/Marcu08/mappamente/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Marcu08/mappamente/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Marcu08/mappamente/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Marcu08/mappamente/releases/tag/v0.1.0

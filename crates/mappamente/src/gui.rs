@@ -6,7 +6,10 @@
 //! redo, coalesced drags and dirty tracking are shared with the core.
 
 use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -14,7 +17,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Modifiers, RichText, Sense, Stroke,
     StrokeKind,
 };
-use mappamente_ai::apply_actions;
+use mappamente_ai::{apply_actions, build_preview};
 use mappamente_core::Editor;
 use mappamente_core::io;
 use mappamente_core::io::recovery::RecoveryCandidate;
@@ -22,7 +25,8 @@ use mappamente_core::layout::{Layout, LayoutNode, LayoutOptions, Metrics};
 use mappamente_core::model::{LayoutKind, MindMap, Node, NodeId, Source};
 use mappamente_core::theme::{Palette, parse_hex};
 
-use crate::ai_panel::{AiPanel, AiPanelAction};
+use crate::ai_panel::{AiMode, AiPanel, AiPanelAction};
+use crate::config::ConfigDir;
 use crate::export;
 use crate::file_watch::{FileEvent, FileWatcher, same_path};
 use crate::icons::{self, Icon};
@@ -41,6 +45,10 @@ const RECOVERY_INTERVAL_MS: u64 = 15_000;
 /// Interval between proactive polls of the on-disk revision, so external
 /// changes that the watcher misses are still detected.
 const REVISION_POLL_INTERVAL_MS: u64 = 2_000;
+/// Maximum delay before a Markdown file is re-hashed even when its metadata and
+/// watcher events are unchanged. The 5 MiB hash costs about 12 ms on Windows;
+/// polling every 30 s keeps the idle I/O cost negligible.
+const MARKDOWN_FORCED_HASH_INTERVAL_MS: u64 = 30_000;
 /// Maximum width of the centred launcher column.
 const LAUNCHER_COLUMN_MAX_WIDTH: f32 = 720.0;
 
@@ -71,7 +79,7 @@ pub fn run(initial: Option<PathBuf>) -> Result<()> {
                 }
                 .to_owned()
             });
-            let mut app = MappamenteApp::new(initial.clone(), system_theme);
+            let mut app = MappamenteApp::new(initial.clone(), system_theme, ConfigDir::system());
             app.apply_visuals(&creation.egui_ctx);
             Ok(Box::new(app))
         }),
@@ -109,6 +117,120 @@ enum ExportFormat {
     Jpeg,
 }
 
+impl ExportFormat {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Svg => "SVG",
+            Self::Pdf => "PDF",
+            Self::Jpeg => "JPEG",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Svg => "svg",
+            Self::Pdf => "pdf",
+            Self::Jpeg => "jpg",
+        }
+    }
+}
+
+/// Result of one background export, delivered back to the UI thread.
+struct ExportOutcome {
+    /// Document generation the request belonged to. Mismatch means stale.
+    epoch: u64,
+    label: &'static str,
+    /// A format-specific success detail, or the error message.
+    result: std::result::Result<Option<String>, String>,
+}
+
+/// Only one export may be in flight. The epoch is bumped whenever the document
+/// is replaced so an outcome from an older document is ignored.
+#[derive(Debug, PartialEq, Eq)]
+enum ExportState {
+    Idle,
+    Running { format: ExportFormat },
+}
+
+/// Result of an automatic reload attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadOutcome {
+    /// The document was replaced with the on-disk version.
+    Reloaded,
+    /// The document was not replaced because the revision is busy or changed
+    /// again; the caller still owns the conflict UI.
+    NotReloaded,
+    /// The reload failed and already recorded a specific error.
+    Failed,
+}
+
+/// Cached Markdown revision. Metadata is the cheap cache key; the revision is
+/// a content hash so a metadata-only touch does not create a conflict.
+#[derive(Clone, Debug)]
+struct MarkdownRevisionCache {
+    path: PathBuf,
+    modified_ns: u64,
+    len: u64,
+    revision: u64,
+}
+
+fn is_markdown_path(path: &Path) -> bool {
+    matches!(io::extension(path).as_deref(), Some("md" | "markdown"))
+}
+
+fn markdown_modified_ns(metadata: &std::fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos() as u64)
+}
+
+fn markdown_revision_uncached(path: &Path) -> std::io::Result<u64> {
+    io::content_revision(path).map_err(|error| match error {
+        mappamente_core::Error::Io(error) => error,
+        other => std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string()),
+    })
+}
+
+fn is_not_found_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Runs an export job off the UI thread and reports exactly one outcome.
+fn spawn_export<F>(
+    label: &'static str,
+    epoch: u64,
+    context: egui::Context,
+    job: F,
+) -> Receiver<ExportOutcome>
+where
+    F: FnOnce() -> std::result::Result<Option<String>, String> + Send + 'static,
+{
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        // A worker panic must still produce an outcome, otherwise the UI can
+        // remain in `Running` until the next unrelated input. Memory
+        // allocation aborts are not recoverable and remain process-level
+        // failures; normal panics are converted to a user-facing error.
+        let result = match catch_unwind(AssertUnwindSafe(job)) {
+            Ok(result) => result,
+            Err(_) => Err("esportazione interrotta da un errore interno".to_owned()),
+        };
+        let _ = sender.send(ExportOutcome {
+            epoch,
+            label,
+            result,
+        });
+        // Wake the UI so `poll_export` can display success or failure even if
+        // the user does not move the mouse.
+        context.request_repaint();
+    });
+    receiver
+}
+
 /// Which top-level view the window is showing. The editor stays in memory
 /// while the launcher is visible, so unsaved work is never discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +250,8 @@ enum LauncherAction {
 }
 
 struct MappamenteApp {
+    /// Explicit configuration directory, resolved once at startup.
+    config: Option<ConfigDir>,
     screen: Screen,
     /// Whether the launcher was opened from an existing editor document.
     launcher_can_return: bool,
@@ -152,6 +276,10 @@ struct MappamenteApp {
     drag: Option<DragState>,
     window_title: String,
     allow_close: bool,
+    export_state: ExportState,
+    export_receiver: Option<Receiver<ExportOutcome>>,
+    export_epoch: u64,
+    notice: Option<String>,
     ai: AiPanel,
     ai_open: bool,
     ai_width: f32,
@@ -168,8 +296,9 @@ struct MappamenteApp {
     last_autosave_time_ms: u64,
     last_recovery_time_ms: u64,
     pending_recovery: Option<RecoveryCandidate>,
-    /// Revision (`modified_at`) of the file we last loaded or saved. Used as
-    /// the expected value for atomic compare-and-save.
+    /// Revision of the file we last loaded or saved: JSON `modified_at` for
+    /// native maps, content hash for Markdown. Used as the expected value for
+    /// atomic compare-and-save and external-change detection.
     base_revision: Option<u64>,
     /// Last revision we observed from disk via the watcher or polling. Used to
     /// suppress repeated prompts and our own save echo events.
@@ -180,13 +309,33 @@ struct MappamenteApp {
     diverged_revision: Option<u64>,
     /// Time of the last proactive revision poll.
     last_revision_poll_ms: u64,
+    /// Cached metadata/content revision for a Markdown document.
+    markdown_revision_cache: Option<MarkdownRevisionCache>,
+    /// Last time the Markdown content was actually read and hashed.
+    last_markdown_hash_ms: u64,
+    /// Test seam: return a conflict choice without opening a native dialog.
+    #[cfg(test)]
+    conflict_choice: Option<rfd::MessageDialogResult>,
+    /// Test seam: bypass the native Save As dialog in deterministic tests.
+    #[cfg(test)]
+    save_as_override: Option<PathBuf>,
+    /// Test seam: simulate cancelling the Save As dialog.
+    #[cfg(test)]
+    save_as_cancel: bool,
+    /// A document-level AI replacement must not be autosaved before the user
+    /// explicitly chooses Save/Save As.
+    autosave_suspended: bool,
 }
 
 impl MappamenteApp {
-    fn new(initial: Option<PathBuf>, system_theme: Option<String>) -> Self {
-        let prefs = UiPrefs::load();
+    fn new(
+        initial: Option<PathBuf>,
+        system_theme: Option<String>,
+        config: Option<ConfigDir>,
+    ) -> Self {
+        let prefs = UiPrefs::load_in(config.as_ref());
         let default_theme = prefs.theme_or(system_theme.as_deref());
-        let mut recent = RecentDocs::load();
+        let mut recent = RecentDocs::load_in(config.as_ref());
         let mut error = None;
         let now_ms = now_ms();
         // An explicit file (CLI or file association) opens straight into the
@@ -195,13 +344,12 @@ impl MappamenteApp {
         let (map, path, pending_recovery, base_revision) = match initial {
             Some(path) => {
                 let recovery = io::recovery::read_recovery(&path).ok().flatten();
-                match io::load_path(&path) {
-                    Ok(map) => {
+                match io::load_path_with_revision(&path) {
+                    Ok((map, revision)) => {
                         if recent.remember(&path, &map.title) {
-                            recent.save();
+                            recent.save_in(config.as_ref());
                         }
-                        let base = Some(map.modified_at);
-                        (map, Some(path), recovery, base)
+                        (map, Some(path), recovery, Some(revision))
                     }
                     Err(load_error) => {
                         error = Some(format!("Could not open {}: {load_error}", path.display()));
@@ -234,6 +382,7 @@ impl MappamenteApp {
         }
 
         Self {
+            config,
             screen,
             launcher_can_return: false,
             recent,
@@ -257,6 +406,10 @@ impl MappamenteApp {
             drag: None,
             window_title: String::new(),
             allow_close: false,
+            export_state: ExportState::Idle,
+            export_receiver: None,
+            export_epoch: 0,
+            notice: None,
             ai: AiPanel::new(),
             ai_open: false,
             ai_width: 380.0,
@@ -277,6 +430,15 @@ impl MappamenteApp {
             last_seen_revision: base_revision,
             diverged_revision: None,
             last_revision_poll_ms: now_ms,
+            markdown_revision_cache: None,
+            last_markdown_hash_ms: now_ms,
+            #[cfg(test)]
+            conflict_choice: None,
+            #[cfg(test)]
+            save_as_override: None,
+            #[cfg(test)]
+            save_as_cancel: false,
+            autosave_suspended: false,
         }
     }
 
@@ -289,8 +451,8 @@ impl MappamenteApp {
         if !self.confirm_discard() {
             return;
         }
-        match io::load_path(&path) {
-            Ok(map) => {
+        match io::load_path_with_revision(&path) {
+            Ok((map, revision)) => {
                 self.remember_path(&path, &map.title);
                 self.screen = Screen::Editor;
                 self.launcher_can_return = false;
@@ -303,6 +465,8 @@ impl MappamenteApp {
                 self.branch_of = collect_branches(&map);
                 self.selected = Some(map.root.id.clone());
                 self.editor = Editor::new(map);
+                self.cancel_ai_preview();
+                self.reset_export_state();
                 self.path = Some(path.clone());
                 self.error = None;
                 self.editing = None;
@@ -315,15 +479,17 @@ impl MappamenteApp {
                 self.fit_pending = true;
                 self.file_watcher.watch(&path);
                 self.pending_recovery = io::recovery::read_recovery(&path).ok().flatten();
-                let base = Some(self.editor.map().modified_at);
-                self.base_revision = base;
-                self.last_seen_revision = base;
+                self.base_revision = Some(revision);
+                self.last_seen_revision = Some(revision);
+                self.markdown_revision_cache = None;
                 self.diverged_revision = None;
+                self.autosave_suspended = false;
                 let now = now_ms();
                 self.last_edit_time_ms = now;
                 self.last_autosave_time_ms = now;
                 self.last_recovery_time_ms = now;
                 self.last_revision_poll_ms = now;
+                self.last_markdown_hash_ms = now;
             }
             Err(error) => {
                 self.error = Some(format!("Could not open {}: {error}", path.display()));
@@ -363,13 +529,65 @@ impl MappamenteApp {
         if !self.confirm_discard() {
             return;
         }
+        let _ = self.replace_document_confirmed(map, false);
+    }
+
+    /// Rejects a replacement when the on-disk revision is no longer the one
+    /// the current document was based on. This runs before any document state
+    /// is changed, so an external edit cannot be silently overwritten.
+    fn replacement_path_is_current(&self) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let actual = if is_markdown_path(path) {
+            // Markdown revisions are content hashes; there is no advisory lock
+            // protocol for the source outline.
+            io::content_revision(path).map_err(|error| {
+                anyhow::anyhow!("cannot verify the current file revision: {error}")
+            })?
+        } else if matches!(io::extension(path).as_deref(), Some("mappa" | "json")) {
+            io::json::try_modified_at(path)
+                .map_err(|error| {
+                    anyhow::anyhow!("cannot verify the current file revision: {error}")
+                })?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "the file is locked; retry the replacement when it is available"
+                    )
+                })?
+        } else {
+            return Err(anyhow::anyhow!(
+                "cannot preserve a non-native document path during replacement"
+            ));
+        };
+        if Some(actual) != self.base_revision {
+            return Err(anyhow::anyhow!(
+                "the file changed on disk while the AI preview was open"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Installs an already confirmed document and starts a fresh editor
+    /// history. `preserve_path` is used by ReplaceDocument: the in-memory
+    /// document is replaced but the path, watcher and disk revision stay
+    /// associated with the file. The new content remains dirty and is never
+    /// written until the user explicitly saves.
+    fn replace_document_confirmed(&mut self, map: MindMap, preserve_path: bool) -> Result<()> {
+        if preserve_path {
+            self.replacement_path_is_current()?;
+        }
+        let old_path = self.path.clone();
+        let old_base_revision = self.base_revision;
+        let old_last_seen_revision = self.last_seen_revision;
         let root = map.root.id.clone();
         self.kind = map.layout;
         self.editor = Editor::new(map);
+        self.cancel_ai_preview();
+        self.reset_export_state();
         self.editor.mark_dirty();
         self.screen = Screen::Editor;
         self.launcher_can_return = false;
-        self.path = None;
         self.selected = Some(root);
         self.error = None;
         self.editing = None;
@@ -380,11 +598,27 @@ impl MappamenteApp {
         self.nodes_initialized = false;
         self.known_nodes.clear();
         self.node_birth.clear();
-        self.file_watcher.clear();
         self.pending_recovery = None;
-        self.base_revision = None;
-        self.last_seen_revision = None;
-        self.diverged_revision = None;
+        self.markdown_revision_cache = None;
+        self.last_markdown_hash_ms = now_ms();
+        if preserve_path {
+            self.path = old_path;
+            self.base_revision = old_base_revision;
+            self.last_seen_revision = old_last_seen_revision;
+            self.diverged_revision = None;
+            self.autosave_suspended = true;
+            self.file_watcher.clear();
+            if let Some(path) = &self.path {
+                self.file_watcher.watch(path);
+            }
+        } else {
+            self.path = None;
+            self.base_revision = None;
+            self.last_seen_revision = None;
+            self.diverged_revision = None;
+            self.autosave_suspended = false;
+            self.file_watcher.clear();
+        }
         let now = now_ms();
         self.last_edit_time_ms = now;
         self.last_autosave_time_ms = now;
@@ -392,12 +626,13 @@ impl MappamenteApp {
         self.last_revision_poll_ms = now;
         self.after_change();
         self.fit_pending = true;
+        Ok(())
     }
 
     /// Records an opened/saved document in the local recent list.
     fn remember_path(&mut self, path: &Path, title: &str) {
         if self.recent.remember(path, title) {
-            self.recent.save();
+            self.recent.save_in(self.config.as_ref());
         }
     }
 
@@ -411,7 +646,7 @@ impl MappamenteApp {
         }
         changed |= self.recent.remember(path, title);
         if changed {
-            self.recent.save();
+            self.recent.save_in(self.config.as_ref());
         }
     }
 
@@ -436,28 +671,40 @@ impl MappamenteApp {
         }
     }
 
-    fn save_as(&mut self) {
+    /// Returns whether the document is clean after the operation. Save As
+    /// cancellation and write failures leave it dirty and return `false`.
+    fn save_as(&mut self) -> bool {
         self.commit_editing();
+        #[cfg(test)]
+        if self.save_as_cancel {
+            return false;
+        }
+        #[cfg(test)]
+        let override_path = self.save_as_override.take();
+        #[cfg(not(test))]
+        let override_path = None;
+
         let title = sanitize_file_name(&self.map().title);
-        let Some(mut path) = rfd::FileDialog::new()
-            .set_title("Save map")
-            .set_file_name(format!("{title}.mappa"))
-            .add_filter("Mappamente map", &["mappa"])
-            .save_file()
-        else {
-            return;
+        let Some(mut path) = override_path.or_else(|| {
+            rfd::FileDialog::new()
+                .set_title("Save map")
+                .set_file_name(format!("{title}.mappa"))
+                .add_filter("Mappamente map", &["mappa"])
+                .save_file()
+        }) else {
+            return false;
         };
         if path.extension().is_none() {
             path.set_extension("mappa");
         }
         if io::extension(&path).as_deref() != Some("mappa") {
             self.error = Some("Save the native format with the .mappa extension".to_owned());
-            return;
+            return false;
         }
-        self.save_to(path);
+        self.save_to(path)
     }
 
-    fn save_to(&mut self, path: PathBuf) {
+    fn save_to(&mut self, path: PathBuf) -> bool {
         if self.path.as_deref() == Some(&path) {
             self.save_current_path(path, true);
         } else {
@@ -480,6 +727,19 @@ impl MappamenteApp {
                 }
             }
         }
+        !self.editor.is_dirty()
+    }
+
+    /// Saves a dirty document before a document-level AI operation. Returns
+    /// `false` when the user cancels or the save fails; the caller must then
+    /// leave the current document untouched.
+    fn save_before_document_change(&mut self) -> bool {
+        self.commit_editing();
+        if !self.editor.is_dirty() {
+            return true;
+        }
+        self.save();
+        !self.editor.is_dirty()
     }
 
     /// Asks before replacing an existing file during Save As. The caller has
@@ -523,14 +783,24 @@ impl MappamenteApp {
     /// Atomically saves the current document to its existing path, checking
     /// `base_revision` to avoid overwriting external changes.
     fn save_current_path(&mut self, path: PathBuf, interactive: bool) {
-        match io::json::save_if_current(&path, self.map(), self.base_revision) {
-            Ok(io::json::SaveResult::Saved(new_revision)) => {
+        // Only periodic autosave may skip a busy lock. Explicit saves keep the
+        // blocking compare-and-save so a user action is never silently lost.
+        let outcome = if interactive {
+            io::json::save_if_current(&path, self.map(), self.base_revision).map(Some)
+        } else {
+            io::json::try_save_if_current(&path, self.map(), self.base_revision)
+        };
+        match outcome {
+            Ok(None) => {
+                // Lock held elsewhere: no read, no write, no state change.
+            }
+            Ok(Some(io::json::SaveResult::Saved(new_revision))) => {
                 self.on_save_success(path, new_revision);
             }
-            Ok(io::json::SaveResult::Conflict {
+            Ok(Some(io::json::SaveResult::Conflict {
                 expected: _,
                 actual,
-            }) => {
+            })) => {
                 let actual = actual.unwrap_or(0);
                 if interactive {
                     self.show_conflict_dialog(actual);
@@ -560,9 +830,12 @@ impl MappamenteApp {
         let old_path = self.path.clone();
         self.editor.mark_saved();
         self.path = Some(path.clone());
+        self.markdown_revision_cache = None;
+        self.last_markdown_hash_ms = now_ms();
         self.base_revision = Some(new_revision);
         self.last_seen_revision = Some(new_revision);
         self.diverged_revision = None;
+        self.autosave_suspended = false;
         self.error = None;
         self.last_autosave_time_ms = now_ms();
         self.file_watcher.watch(&path);
@@ -595,6 +868,10 @@ impl MappamenteApp {
         if !self.editor.is_dirty() {
             return;
         }
+        // Document-level AI replacement is kept dirty until an explicit save.
+        if self.autosave_suspended {
+            return;
+        }
         // Suspend autosave while we already know we diverged from disk.
         if self.diverged_revision.is_some() {
             return;
@@ -620,7 +897,7 @@ impl MappamenteApp {
         let Some(path) = self.path.clone() else {
             return;
         };
-        if !self.editor.is_dirty() {
+        if !self.editor.is_dirty() && self.pending_edit_text().is_none() {
             return;
         }
         let now = now_ms();
@@ -628,26 +905,101 @@ impl MappamenteApp {
             return;
         }
         self.last_recovery_time_ms = now;
-        // include the in-progress text edit: a crash while typing is exactly
+        // Markdown has a content-hash revision, while native files use their
+        // saved `modified_at`. Pass the base revision so a snapshot is never
+        // offered after the source it was built from has changed.
+        let source_revision = if is_markdown_path(&path) {
+            self.base_revision
+        } else {
+            None
+        };
+        // Include the in-progress text edit: a crash while typing is exactly
         // when recovery matters, and the live map still holds the old label.
-        if let Err(error) = io::recovery::write_recovery(&path, &self.recovery_map()) {
+        if let Err(error) = io::recovery::write_recovery_with_source_revision(
+            &path,
+            &self.recovery_map(),
+            source_revision,
+        ) {
             eprintln!("mappamente: could not write recovery snapshot: {error}");
         }
+    }
+
+    /// The text currently being edited, when it differs from the committed
+    /// document. Typing alone does not mark the editor dirty.
+    ///
+    /// The empty buffer follows `commit_editing`: an existing node becomes
+    /// "Untitled", while an empty new node would be removed and has no text to
+    /// preserve.
+    fn pending_edit_text(&self) -> Option<(NodeId, String)> {
+        let edit = self.editing.as_ref()?;
+        let mut text = edit.buffer.trim().to_owned();
+        if text.is_empty() {
+            if edit.is_new {
+                return None;
+            }
+            text = "Untitled".to_owned();
+        }
+        let current = self.map().find(&edit.id)?.text.as_str();
+        (text != current).then(|| (edit.id.clone(), text))
     }
 
     /// A copy of the document with the pending text edit applied, used only
     /// for recovery snapshots. The live editor is never modified here.
     fn recovery_map(&self) -> MindMap {
         let mut map = self.map().clone();
-        if let Some(edit) = &self.editing {
-            let text = edit.buffer.trim();
-            if !text.is_empty()
-                && let Some(node) = map.find_mut(&edit.id)
-            {
-                node.text = text.to_owned();
-            }
+        if let Some((id, text)) = self.pending_edit_text() {
+            // `edit` validates and calls `touch`. A direct field assignment
+            // leaves `modified_at` unchanged, and `read_recovery` would then
+            // discard the snapshot as not newer than the saved file.
+            let _ = map.edit(|draft| draft.set_text(&id, text));
         }
         map
+    }
+
+    /// Returns the current revision of `path`: the JSON `modified_at` for
+    /// native maps, a cached content hash for Markdown. `force_hash` is used
+    /// when the watcher reported an event but metadata did not change.
+    fn current_revision(&mut self, path: &Path, force_hash: bool) -> Result<Option<u64>> {
+        if is_markdown_path(path) {
+            Ok(Some(self.markdown_revision(path, force_hash)?))
+        } else {
+            try_saved_modified_at(path)
+        }
+    }
+
+    /// Content revision for a Markdown file. Metadata is the cheap cache key;
+    /// the file is read when metadata changes, an event forces a hash, or the
+    /// periodic forced hash is due.
+    fn markdown_revision(&mut self, path: &Path, force_hash: bool) -> std::io::Result<u64> {
+        let metadata = std::fs::metadata(path)?;
+        let len = metadata.len();
+        if len > io::MAX_MAP_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "the Markdown file is larger than {} bytes",
+                    io::MAX_MAP_FILE_BYTES
+                ),
+            ));
+        }
+        let modified_ns = markdown_modified_ns(&metadata);
+        if !force_hash
+            && let Some(cached) = &self.markdown_revision_cache
+            && cached.path.as_path() == path
+            && cached.modified_ns == modified_ns
+            && cached.len == len
+        {
+            return Ok(cached.revision);
+        }
+        let revision = markdown_revision_uncached(path)?;
+        self.markdown_revision_cache = Some(MarkdownRevisionCache {
+            path: path.to_path_buf(),
+            modified_ns,
+            len,
+            revision,
+        });
+        self.last_markdown_hash_ms = now_ms();
+        Ok(revision)
     }
 
     /// Checks for file-system events from the watcher and acts on real external
@@ -673,20 +1025,54 @@ impl MappamenteApp {
         }
 
         if removed {
-            self.handle_file_removed(path);
-            return;
-        }
-
-        let mut external_revision = self.last_seen_revision;
-        if changed && let Ok(revision) = saved_modified_at(&path) {
-            external_revision = external_revision.max(Some(revision));
+            if path.exists() {
+                // Atomic saves rename a temporary file over the target. The
+                // watcher can report the old target as removed before it
+                // reports the replacement; only a missing path is a real
+                // deletion. Treat the rename as a content change so the same
+                // revision pass can reload or surface a conflict.
+                changed = true;
+            } else {
+                self.handle_file_removed(path);
+                return;
+            }
         }
 
         // Periodic poll catches changes the watcher may have dropped.
-        if now.saturating_sub(self.last_revision_poll_ms) >= REVISION_POLL_INTERVAL_MS {
+        let poll_due = now.saturating_sub(self.last_revision_poll_ms) >= REVISION_POLL_INTERVAL_MS;
+        if poll_due {
             self.last_revision_poll_ms = now;
-            if let Ok(revision) = saved_modified_at(&path) {
-                external_revision = external_revision.max(Some(revision));
+        }
+        if !changed && !poll_due {
+            return;
+        }
+
+        let markdown = is_markdown_path(&path);
+        let force_hash = changed
+            || (markdown
+                && now.saturating_sub(self.last_markdown_hash_ms)
+                    >= MARKDOWN_FORCED_HASH_INTERVAL_MS);
+        let mut external_revision = self.last_seen_revision;
+        match self.current_revision(&path, force_hash) {
+            Ok(Some(revision)) => {
+                if markdown {
+                    external_revision = Some(revision);
+                } else {
+                    external_revision = external_revision.max(Some(revision));
+                }
+            }
+            Ok(None) => {}
+            Err(error) if markdown && is_not_found_error(&error) => {
+                self.handle_file_removed(path);
+                return;
+            }
+            Err(error) if markdown => {
+                self.error = Some(format!("Could not check {}: {error}", path.display()));
+                return;
+            }
+            Err(_) => {
+                // Preserve the native behavior: a transient revision read error
+                // is neither a deletion nor a successful reload.
             }
         }
 
@@ -695,8 +1081,19 @@ impl MappamenteApp {
         };
         self.last_seen_revision = Some(external_revision);
 
-        // Ignore our own save echo and revisions we have already seen.
-        if Some(external_revision) <= self.base_revision {
+        if markdown {
+            if self.base_revision.is_none() {
+                // The initial hash could not be taken at load time; adopt the
+                // first observable revision instead of reporting a conflict.
+                self.base_revision = Some(external_revision);
+                return;
+            }
+            // A content hash is not ordered: any different value is a change.
+            if self.base_revision == Some(external_revision) {
+                return;
+            }
+        } else if Some(external_revision) <= self.base_revision {
+            // Ignore our own save echo and revisions we have already seen.
             return;
         }
         // Do not prompt again for the revision the user already chose to keep.
@@ -704,17 +1101,32 @@ impl MappamenteApp {
             return;
         }
 
-        if !self.editor.is_dirty() {
-            // No local changes: safe to reload automatically.
-            self.reload_from_disk();
-            self.error = Some(format!(
-                "{} was updated externally and reloaded.",
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("The file")
-            ));
-        } else {
+        // An inline edit is not part of the editor history yet, so
+        // `Editor::is_dirty()` is still false. Commit it before deciding:
+        // this preserves the typed text, marks the document dirty and turns
+        // the external change into a normal conflict. The text remains
+        // undoable and is never silently replaced by the reload.
+        if self.pending_edit_text().is_some() {
+            self.commit_editing();
+        }
+        let pending_drag = self.drag.as_ref().is_some_and(|drag| drag.moved);
+        if self.editor.is_dirty() || pending_drag {
             self.show_conflict_dialog(external_revision);
+            return;
+        }
+        match self.try_reload_from_disk() {
+            // No local changes and no competing lock: safe to reload.
+            ReloadOutcome::Reloaded => {
+                self.error = Some(format!(
+                    "{} was updated externally and reloaded.",
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("The file")
+                ));
+            }
+            ReloadOutcome::NotReloaded => self.show_conflict_dialog(external_revision),
+            // Keep the specific reload error instead of claiming success.
+            ReloadOutcome::Failed => {}
         }
     }
 
@@ -728,42 +1140,101 @@ impl MappamenteApp {
         self.file_watcher.clear();
         self.base_revision = None;
         self.last_seen_revision = None;
+        self.markdown_revision_cache = None;
     }
 
-    fn reload_from_disk(&mut self) {
+    fn reload_from_disk(&mut self) -> bool {
         let Some(path) = self.path.clone() else {
-            return;
+            return false;
         };
         self.commit_editing();
-        match io::load_path(&path) {
-            Ok(map) => {
-                self.kind = map.layout;
-                self.theme = Palette::by_name(&map.theme).name.to_owned();
-                self.tokens = Tokens::for_theme(&self.theme);
-                self.applied_style = None;
-                self.layout = compute_layout(&map, self.kind);
-                self.colors = collect_colors(&map);
-                self.branch_of = collect_branches(&map);
-                self.selected = Some(map.root.id.clone());
-                self.editor = Editor::new(map);
-                self.editing = None;
-                self.drag = None;
-                self.hovered = None;
-                self.fit_animation = None;
-                self.known_nodes.clear();
-                self.node_birth.clear();
-                self.nodes_initialized = false;
-                self.fit_pending = true;
-                self.error = None;
-                let base = Some(self.editor.map().modified_at);
-                self.base_revision = base;
-                self.last_seen_revision = base;
-                self.diverged_revision = None;
+        match io::load_path_with_revision(&path) {
+            Ok((map, revision)) => {
+                self.apply_loaded_map_with_revision(map, revision);
+                true
             }
             Err(error) => {
                 self.error = Some(format!("Could not reload {}: {error}", path.display()));
+                false
             }
         }
+    }
+
+    /// Automatic reload from the watcher/poll path. A busy lock leaves memory,
+    /// history and error state untouched.
+    fn try_reload_from_disk(&mut self) -> ReloadOutcome {
+        let Some(path) = self.path.clone() else {
+            return ReloadOutcome::NotReloaded;
+        };
+        // Markdown is not part of the advisory-lock protocol; load_path does
+        // not take a lock for it, so the blocking path is safe here.
+        if !matches!(io::extension(&path).as_deref(), Some("mappa" | "json")) {
+            return if self.reload_from_disk() {
+                ReloadOutcome::Reloaded
+            } else {
+                ReloadOutcome::Failed
+            };
+        }
+        let map = match io::json::try_load(&path) {
+            Ok(Some(map)) => map,
+            Ok(None) => return ReloadOutcome::NotReloaded,
+            Err(error) => {
+                self.error = Some(format!("Could not reload {}: {error}", path.display()));
+                return ReloadOutcome::NotReloaded;
+            }
+        };
+        self.commit_editing();
+        self.apply_loaded_map(map);
+        ReloadOutcome::Reloaded
+    }
+
+    fn apply_loaded_map(&mut self, map: MindMap) {
+        let revision = map.modified_at;
+        self.apply_loaded_map_with_revision(map, revision);
+    }
+
+    fn apply_loaded_map_with_revision(&mut self, map: MindMap, revision: u64) {
+        self.cancel_ai_preview();
+        self.reset_export_state();
+        self.kind = map.layout;
+        self.theme = Palette::by_name(&map.theme).name.to_owned();
+        self.tokens = Tokens::for_theme(&self.theme);
+        self.applied_style = None;
+        self.layout = compute_layout(&map, self.kind);
+        self.colors = collect_colors(&map);
+        self.branch_of = collect_branches(&map);
+        self.selected = Some(map.root.id.clone());
+        self.editor = Editor::new(map);
+        self.editing = None;
+        self.drag = None;
+        self.hovered = None;
+        self.fit_animation = None;
+        self.known_nodes.clear();
+        self.node_birth.clear();
+        self.nodes_initialized = false;
+        self.fit_pending = true;
+        self.error = None;
+        self.base_revision = Some(revision);
+        self.last_seen_revision = Some(revision);
+        self.markdown_revision_cache = None;
+        self.last_markdown_hash_ms = now_ms();
+        self.diverged_revision = None;
+        self.autosave_suspended = false;
+    }
+
+    fn ask_conflict(&mut self, file: &str) -> rfd::MessageDialogResult {
+        #[cfg(test)]
+        if let Some(choice) = self.conflict_choice.take() {
+            return choice;
+        }
+        rfd::MessageDialog::new()
+            .set_title("External changes detected")
+            .set_description(format!(
+                "{file} was modified externally while you had unsaved changes.\n\nYes = Reload the external version (lose local changes)\nNo = Keep your local version\nCancel = Save your version under a new name"
+            ))
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::YesNoCancel)
+            .show()
     }
 
     fn show_conflict_dialog(&mut self, external_modified_at: u64) {
@@ -774,14 +1245,7 @@ impl MappamenteApp {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("the file");
-        let choice = rfd::MessageDialog::new()
-            .set_title("External changes detected")
-            .set_description(format!(
-                "{file} was modified externally while you had unsaved changes.\n\nYes = Reload the external version (lose local changes)\nNo = Keep your local version\nCancel = Save your version under a new name"
-            ))
-            .set_level(rfd::MessageLevel::Warning)
-            .set_buttons(rfd::MessageButtons::YesNoCancel)
-            .show();
+        let choice = self.ask_conflict(file);
 
         match choice {
             rfd::MessageDialogResult::Yes => {
@@ -822,39 +1286,65 @@ impl MappamenteApp {
             .show();
 
         if choice == rfd::MessageDialogResult::Yes {
-            let original_path = candidate.original_path.clone();
-            let map = candidate.map;
-            // The saved file may be missing: make the recovered document
-            // current at its original path so it can be saved and watched.
-            self.path = Some(original_path.clone());
-            self.file_watcher.watch(&original_path);
-            self.base_revision = None;
-            self.last_seen_revision = None;
-            self.diverged_revision = None;
-            self.launcher_can_return = true;
-            self.kind = map.layout;
-            self.theme = Palette::by_name(&map.theme).name.to_owned();
-            self.tokens = Tokens::for_theme(&self.theme);
-            self.applied_style = None;
-            self.layout = compute_layout(&map, self.kind);
-            self.colors = collect_colors(&map);
-            self.branch_of = collect_branches(&map);
-            self.selected = Some(map.root.id.clone());
-            self.editor = Editor::new(map);
-            self.editor.mark_dirty();
-            self.editing = None;
-            self.drag = None;
-            self.hovered = None;
-            self.fit_animation = None;
-            self.known_nodes.clear();
-            self.node_birth.clear();
-            self.nodes_initialized = false;
-            self.fit_pending = true;
-            self.error = Some(format!(
-                "Recovered unsaved changes saved {}.",
-                recovery_age(candidate.recovered_at)
-            ));
+            self.restore_recovery(candidate);
         }
+    }
+
+    /// Installs a recovery snapshot as the dirty in-memory document. The base
+    /// revision is the source revision captured with the snapshot, not the
+    /// current one: this lets the normal revision poll report a source change
+    /// that happened while the recovery dialog was open. Without it, a recovery
+    /// could silently overwrite newer content.
+    fn restore_recovery(&mut self, candidate: RecoveryCandidate) {
+        let original_path = candidate.original_path.clone();
+        let (base_revision, current_revision) = if is_markdown_path(&original_path) {
+            let base = candidate.source_revision;
+            let current = markdown_revision_uncached(&original_path).ok();
+            (base, current)
+        } else {
+            let base = candidate.disk_modified_at;
+            let current = io::json::try_modified_at(&original_path).ok().flatten();
+            (base, current)
+        };
+        let map = candidate.map;
+        // The saved file may be missing: make the recovered document current
+        // at its original path so it can be saved and watched.
+        self.path = Some(original_path.clone());
+        self.file_watcher.watch(&original_path);
+        self.markdown_revision_cache = None;
+        self.last_markdown_hash_ms = now_ms();
+        self.base_revision = base_revision;
+        self.last_seen_revision = current_revision.or(base_revision);
+        self.diverged_revision = None;
+        // Keep the recovered document dirty until the user explicitly saves.
+        // This leaves room to review it and prevents an automatic overwrite if
+        // the file changed while the recovery prompt was open.
+        self.autosave_suspended = true;
+        self.launcher_can_return = true;
+        self.kind = map.layout;
+        self.theme = Palette::by_name(&map.theme).name.to_owned();
+        self.tokens = Tokens::for_theme(&self.theme);
+        self.applied_style = None;
+        self.layout = compute_layout(&map, self.kind);
+        self.colors = collect_colors(&map);
+        self.branch_of = collect_branches(&map);
+        self.selected = Some(map.root.id.clone());
+        self.editor = Editor::new(map);
+        self.cancel_ai_preview();
+        self.reset_export_state();
+        self.editor.mark_dirty();
+        self.editing = None;
+        self.drag = None;
+        self.hovered = None;
+        self.fit_animation = None;
+        self.known_nodes.clear();
+        self.node_birth.clear();
+        self.nodes_initialized = false;
+        self.fit_pending = true;
+        self.error = Some(format!(
+            "Recovered unsaved changes saved {}.",
+            recovery_age(candidate.recovered_at)
+        ));
     }
 
     /// Recomputes derived data after a document change and prunes stale ids.
@@ -959,34 +1449,104 @@ impl MappamenteApp {
     }
 
     fn handle_ai_action(&mut self, action: AiPanelAction) {
-        match action {
-            AiPanelAction::Apply { reply, plan } => {
-                self.commit_editing();
-                if plan.actions.is_empty() {
-                    self.ai.finish(reply, 0);
-                    return;
-                }
-                match self
-                    .editor
-                    .apply("AI edit", |map| apply_actions(map, &plan.actions))
-                {
-                    Ok(summary) => {
-                        self.error = None;
-                        self.drag = None;
-                        if let Some(id) = summary.node_ids.first() {
-                            self.selected = Some(id.clone());
-                        }
-                        self.after_change();
-                        self.ai.finish(reply, summary.applied);
-                    }
-                    Err(error) => {
-                        let message = format!("L'AI ha proposto modifiche non valide: {error}");
-                        self.error = Some(message.clone());
-                        self.ai.fail(reply, message);
-                    }
-                }
+        let AiPanelAction::Confirm { preview, mode } = action;
+        // The UI normally removes the pending preview before returning the
+        // action; direct callers (tests) must not leave a duplicate pending.
+        self.ai.cancel_pending();
+        match mode {
+            AiMode::Edit => self.confirm_ai_edit(preview),
+            AiMode::NewDocument | AiMode::ReplaceDocument => {
+                self.confirm_ai_document(preview, mode)
             }
         }
+    }
+
+    fn confirm_ai_edit(&mut self, preview: mappamente_ai::PlanPreview) {
+        self.commit_editing();
+        // The user may have edited, undone or replaced the document
+        // since the preview was shown. A stale preview is never applied.
+        if self.editor.map() != &preview.expected {
+            self.ai.stale_preview();
+            self.error = Some(
+                "La mappa è cambiata dopo l'anteprima: conferma rifiutata. Nessuna modifica applicata."
+                    .to_owned(),
+            );
+            return;
+        }
+        // Re-check applicability on the live document before committing.
+        if let Err(error) = build_preview(self.editor.map(), &preview.plan) {
+            let message = format!("L'AI ha proposto modifiche non valide: {error}");
+            self.error = Some(message.clone());
+            self.ai.fail(preview.reply.clone(), message);
+            return;
+        }
+        match self
+            .editor
+            .apply("AI edit", |map| apply_actions(map, &preview.plan.actions))
+        {
+            Ok(summary) => {
+                self.error = None;
+                self.drag = None;
+                if let Some(id) = summary.node_ids.first() {
+                    self.selected = Some(id.clone());
+                }
+                self.after_change();
+                self.ai.finish(preview.reply.clone(), summary.applied);
+            }
+            Err(error) => {
+                let message = format!("L'AI ha proposto modifiche non valide: {error}");
+                self.error = Some(message.clone());
+                self.ai.fail(preview.reply.clone(), message);
+            }
+        }
+    }
+
+    fn confirm_ai_document(&mut self, preview: mappamente_ai::PlanPreview, mode: AiMode) {
+        self.commit_editing();
+        if self.editor.map() != &preview.expected {
+            self.ai.stale_preview();
+            self.error = Some(
+                "La mappa è cambiata dopo l'anteprima: creazione rifiutata. Nessuna modifica applicata."
+                    .to_owned(),
+            );
+            return;
+        }
+
+        // The AI confirmation is not a discard confirmation. Preserve dirty
+        // work through the normal Save/Save As path; cancellation or failure
+        // leaves the current document untouched.
+        if !self.save_before_document_change() {
+            let message =
+                "Creazione annullata: salva il documento corrente prima di procedere.".to_owned();
+            self.error = Some(message.clone());
+            self.ai.fail(preview.reply.clone(), message);
+            return;
+        }
+        // Saving does not change map content, but a conflict dialog can reload
+        // it. Re-check before installing the generated document.
+        if self.editor.map() != &preview.expected {
+            self.ai.stale_preview();
+            self.error =
+                Some("La mappa è cambiata durante il salvataggio: creazione rifiutata.".to_owned());
+            return;
+        }
+
+        let preserve_path = mode == AiMode::ReplaceDocument;
+        if let Err(error) = self.replace_document_confirmed(preview.result, preserve_path) {
+            self.ai.fail(
+                preview.reply.clone(),
+                format!("Sostituzione rifiutata: {error}"),
+            );
+            self.error = Some(format!("Sostituzione rifiutata: {error}"));
+            return;
+        }
+        self.ai.finish_document(preview.reply, mode);
+    }
+
+    /// Drops pending AI work and invalidates in-flight requests when the
+    /// document is replaced or reloaded.
+    fn cancel_ai_preview(&mut self) {
+        self.ai.invalidate_for_document();
     }
 
     #[cfg(windows)]
@@ -1705,7 +2265,7 @@ impl MappamenteApp {
 
     fn remove_recent(&mut self, index: usize) {
         if self.recent.remove(index) {
-            self.recent.save();
+            self.recent.save_in(self.config.as_ref());
         }
     }
 
@@ -1713,6 +2273,10 @@ impl MappamenteApp {
         let tokens = self.tokens;
         let can_undo = self.editing.is_none() && self.editor.can_undo();
         let can_redo = self.editing.is_none() && self.editor.can_redo();
+        // The toolbar is an overlay anchored over the canvas. When the AI panel
+        // leaves a narrow canvas, wrap its buttons instead of letting it paint
+        // over the panel's header and controls.
+        let toolbar_max_width = (ui.available_width() - 24.0).max(220.0);
 
         egui::Area::new(egui::Id::unique("mappamente_toolbar"))
             .anchor(
@@ -1728,6 +2292,7 @@ impl MappamenteApp {
             )
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
+                ui.set_max_width(toolbar_max_width);
                 egui::Frame::default()
                     .fill(tokens.surface)
                     .stroke(Stroke::new(1.0, tokens.border))
@@ -1735,7 +2300,7 @@ impl MappamenteApp {
                     .shadow(tokens.floating_shadow())
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if self.toolbar_button(ui, Icon::New, false, true, "New map · Ctrl+N")
                             {
                                 self.new_map();
@@ -1758,28 +2323,40 @@ impl MappamenteApp {
                             {
                                 self.save_as();
                             }
+                            let export_busy = !matches!(self.export_state, ExportState::Idle);
+                            let export_tooltip = if export_busy {
+                                "Esportazione in corso…"
+                            } else {
+                                "Esporta SVG, PDF o JPEG"
+                            };
                             let export = self.toolbar_icon_response(
                                 ui,
                                 Icon::Export,
                                 false,
-                                true,
-                                "Esporta SVG, PDF o JPEG",
+                                !export_busy,
+                                export_tooltip,
                             );
                             egui::Popup::menu(&export).show(|ui| {
-                                if ui.button("Esporta SVG…").clicked() {
-                                    self.export_map(ExportFormat::Svg);
+                                if ui
+                                    .add_enabled(!export_busy, egui::Button::new("Esporta SVG…"))
+                                    .clicked()
+                                {
+                                    self.export_map(ExportFormat::Svg, ui.ctx());
                                     ui.close();
                                 }
                                 if ui
-                                    .button("Esporta PDF…")
+                                    .add_enabled(!export_busy, egui::Button::new("Esporta PDF…"))
                                     .on_hover_text("Mappe grandi: più pagine A3 a scala leggibile")
                                     .clicked()
                                 {
-                                    self.export_map(ExportFormat::Pdf);
+                                    self.export_map(ExportFormat::Pdf, ui.ctx());
                                     ui.close();
                                 }
-                                if ui.button("Esporta JPEG…").clicked() {
-                                    self.export_map(ExportFormat::Jpeg);
+                                if ui
+                                    .add_enabled(!export_busy, egui::Button::new("Esporta JPEG…"))
+                                    .clicked()
+                                {
+                                    self.export_map(ExportFormat::Jpeg, ui.ctx());
                                     ui.close();
                                 }
                             });
@@ -1845,7 +2422,7 @@ impl MappamenteApp {
                                     "Dot grid",
                                 ) {
                                     self.prefs.grid = !self.prefs.grid;
-                                    self.prefs.save();
+                                    self.prefs.save_in(self.config.as_ref());
                                 }
                             }
 
@@ -1899,14 +2476,14 @@ impl MappamenteApp {
                                     }
                                     ui.separator();
                                     if ui.checkbox(&mut self.prefs.grid, "Dot grid").changed() {
-                                        self.prefs.save();
+                                        self.prefs.save_in(self.config.as_ref());
                                     }
                                     if ui
                                         .checkbox(&mut self.prefs.animations, "Animations")
                                         .changed()
                                     {
                                         self.applied_style = None;
-                                        self.prefs.save();
+                                        self.prefs.save_in(self.config.as_ref());
                                     }
                                 },
                             )
@@ -1963,15 +2540,35 @@ impl MappamenteApp {
         response.on_hover_text(tooltip)
     }
 
-    fn export_map(&mut self, format: ExportFormat) {
-        self.commit_editing();
-        let map = self.editor.map();
-        let stem = sanitize_file_name(&map.title);
-        let (label, extension) = match format {
-            ExportFormat::Svg => ("SVG", "svg"),
-            ExportFormat::Pdf => ("PDF", "pdf"),
-            ExportFormat::Jpeg => ("JPEG", "jpg"),
+    /// Concise success message for a PDF, based on the generated file.
+    fn pdf_export_notice(info: &export::PdfExportInfo) -> String {
+        let pages = if info.pages == 1 {
+            "1 pagina".to_owned()
+        } else {
+            format!("{} pagine ({}×{})", info.pages, info.columns, info.rows)
         };
+        let readability = match info.readability() {
+            export::PdfReadability::Readable => "testo leggibile a stampa",
+            export::PdfReadability::Small => "testo piccolo a stampa",
+            export::PdfReadability::Overview => "anteprima: ingrandisci o usa SVG",
+        };
+        format!(
+            "PDF esportato: {pages}, scala {:.0}%, testo ~{:.1} pt — {readability}.",
+            info.scale_percent(),
+            info.text_size_pt
+        )
+    }
+
+    fn export_map(&mut self, format: ExportFormat, context: &egui::Context) {
+        // A second request while one is running would duplicate work and could
+        // deliver results out of order. The UI keeps every export button busy.
+        if !matches!(self.export_state, ExportState::Idle) {
+            return;
+        }
+        self.commit_editing();
+        let stem = sanitize_file_name(&self.map().title);
+        let label = format.label();
+        let extension = format.extension();
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(format!("{stem}.{extension}"))
             .add_filter(label, &[extension])
@@ -1980,15 +2577,70 @@ impl MappamenteApp {
             return;
         };
         let path = ensure_extension(path, extension);
-        let result = match format {
-            ExportFormat::Svg => export::export_svg(map, &path),
-            ExportFormat::Pdf => export::export_pdf(map, &path),
-            ExportFormat::Jpeg => export::export_jpeg(map, &path),
+        // The worker owns a snapshot: it never touches `self` or any egui state.
+        let snapshot = self.editor.map().clone();
+        let epoch = self.export_epoch;
+        let job = move || {
+            match format {
+                ExportFormat::Svg => export::export_svg(&snapshot, &path).map(|()| None),
+                ExportFormat::Pdf => export::export_pdf_with_info(&snapshot, &path)
+                    .map(|info| Some(MappamenteApp::pdf_export_notice(&info))),
+                ExportFormat::Jpeg => export::export_jpeg(&snapshot, &path).map(|()| None),
+            }
+            .map_err(|error| format!("{error:#}"))
         };
-        match result {
-            Ok(()) => self.error = None,
-            Err(error) => self.error = Some(format!("Esportazione non riuscita: {error:#}")),
+        self.export_receiver = Some(spawn_export(label, epoch, context.clone(), job));
+        self.export_state = ExportState::Running { format };
+        self.notice = None;
+        self.error = None;
+    }
+
+    /// Applies a finished export on the UI thread only. Called once per frame.
+    fn poll_export(&mut self, context: &egui::Context) {
+        let Some(receiver) = &self.export_receiver else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(outcome) => {
+                self.export_receiver = None;
+                self.export_state = ExportState::Idle;
+                // The document changed while the worker was running: the file
+                // may be valid, but it is not the document the user now sees.
+                if outcome.epoch != self.export_epoch {
+                    return;
+                }
+                match outcome.result {
+                    Ok(detail) => {
+                        self.error = None;
+                        self.notice = Some(detail.unwrap_or_else(|| {
+                            format!("{} esportato correttamente", outcome.label)
+                        }));
+                    }
+                    Err(error) => {
+                        self.notice = None;
+                        self.error = Some(format!("Esportazione non riuscita: {error}"));
+                    }
+                }
+                context.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.export_receiver = None;
+                self.export_state = ExportState::Idle;
+                self.notice = None;
+                self.error =
+                    Some("Esportazione interrotta: worker terminato senza risultato".to_owned());
+                context.request_repaint();
+            }
         }
+    }
+
+    /// Invalidates any in-flight export when the current document is replaced.
+    fn reset_export_state(&mut self) {
+        self.export_epoch = self.export_epoch.wrapping_add(1);
+        self.export_state = ExportState::Idle;
+        self.export_receiver = None;
+        self.notice = None;
     }
 
     fn set_layout(&mut self, kind: LayoutKind) {
@@ -2047,7 +2699,7 @@ impl MappamenteApp {
             .is_some()
         {
             self.prefs.theme = Some(theme.to_owned());
-            self.prefs.save();
+            self.prefs.save_in(self.config.as_ref());
         }
     }
 
@@ -2084,28 +2736,46 @@ impl MappamenteApp {
         );
         let font = FontId::proportional(style::FONT_SMALL);
         let status = painter.layout_no_wrap(text, font.clone(), tokens.text_muted);
-        let error = self.error.as_ref().map(|error| {
-            painter.layout(
-                error.clone(),
-                font,
-                tokens.error,
-                (viewport.width() - 48.0).clamp(180.0, 440.0),
-            )
-        });
+        let text_width = (viewport.width() - 48.0).clamp(180.0, 440.0);
+        let error = self
+            .error
+            .as_ref()
+            .map(|error| painter.layout(error.clone(), font.clone(), tokens.error, text_width));
+        // No invented percentages: heavy exports only report an indeterminate
+        // "in progress" state. A completed export keeps a short success notice.
+        let message = match &self.export_state {
+            ExportState::Running { format, .. } => Some((
+                format!("Esportazione {} in corso…", format.label()),
+                tokens.warning,
+            )),
+            _ => self
+                .notice
+                .as_ref()
+                .map(|notice| (notice.clone(), tokens.success)),
+        }
+        .map(|(text, color)| (painter.layout(text, font, color, text_width), color));
 
         let padding = 10.0;
         let dot_width = 14.0;
         let error_height = error
             .as_ref()
             .map_or(0.0, |galley| galley.size().y + style::SPACE_1);
+        let message_height = message
+            .as_ref()
+            .map_or(0.0, |(galley, _)| galley.size().y + style::SPACE_1);
         let width = (status.size().x + dot_width + padding * 2.0)
             .max(
                 error
                     .as_ref()
                     .map_or(0.0, |galley| galley.size().x + padding * 2.0),
             )
+            .max(
+                message
+                    .as_ref()
+                    .map_or(0.0, |(galley, _)| galley.size().x + padding * 2.0),
+            )
             .min(viewport.width() - 24.0);
-        let height = status.size().y + error_height + padding * 2.0;
+        let height = status.size().y + error_height + message_height + padding * 2.0;
         let rect = egui::Rect::from_min_size(
             egui::pos2(
                 viewport.center().x - width * 0.5,
@@ -2134,7 +2804,7 @@ impl MappamenteApp {
             StrokeKind::Inside,
         );
 
-        let line_y = rect.top() + padding + error_height;
+        let line_y = rect.top() + padding + error_height + message_height;
         painter.circle_filled(
             egui::pos2(rect.left() + padding + 3.0, line_y + status.size().y * 0.5),
             3.0,
@@ -2156,59 +2826,67 @@ impl MappamenteApp {
                 tokens.error,
             );
         }
+        if let Some((message, color)) = message {
+            painter.galley(
+                egui::pos2(rect.left() + padding, rect.top() + padding + error_height),
+                message,
+                color,
+            );
+        }
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let tokens = self.tokens;
-        egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(tokens.bg))
-            .show(ui, |ui| {
-                let available = ui.available_size();
-                let (response, painter) = ui.allocate_painter(available, Sense::click_and_drag());
-                let viewport = response.rect;
-                if viewport.width() < 2.0 || viewport.height() < 2.0 {
-                    return;
-                }
+        // The root UI is already the remaining area after the AI panel. A
+        // nested CentralPanel would use the full parent rect and paint over
+        // the panel; a frame consumes exactly the space left by the side panel.
+        egui::Frame::default().fill(tokens.bg).show(ui, |ui| {
+            let available = ui.available_size();
+            let (response, painter) = ui.allocate_painter(available, Sense::click_and_drag());
+            let viewport = response.rect;
+            if viewport.width() < 2.0 || viewport.height() < 2.0 {
+                return;
+            }
 
-                if self.fit_pending {
-                    self.begin_fit(ui.ctx(), viewport);
-                    self.fit_pending = false;
-                }
-                self.update_fit_animation(ui.ctx());
+            if self.fit_pending {
+                self.begin_fit(ui.ctx(), viewport);
+                self.fit_pending = false;
+            }
+            self.update_fit_animation(ui.ctx());
 
-                let now = ui.input(|input| input.time);
-                self.track_node_births(now);
-                let pointer = ui.input(|input| input.pointer.hover_pos());
-                self.hovered = pointer
-                    .and_then(|position| self.node_at(position, viewport))
-                    .map(|node| node.id.clone());
+            let now = ui.input(|input| input.time);
+            self.track_node_births(now);
+            let pointer = ui.input(|input| input.pointer.hover_pos());
+            self.hovered = pointer
+                .and_then(|position| self.node_at(position, viewport))
+                .map(|node| node.id.clone());
 
-                // Trackpad pinch zoom takes precedence; fall back to scroll-wheel zoom.
-                let zoom_delta = ui.input(|input| input.zoom_delta());
-                let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-                if response.hovered() && (zoom_delta != 1.0 || scroll.abs() > 0.01) {
-                    self.fit_animation = None;
-                    let pointer = pointer.unwrap_or_else(|| viewport.center());
-                    let before = self.world_at(pointer, viewport);
-                    let factor = if zoom_delta != 1.0 {
-                        zoom_delta
-                    } else {
-                        (scroll * 0.0015).exp()
-                    };
-                    self.zoom = (self.zoom * factor).clamp(0.08, 4.0);
-                    let after = self.world_at(pointer, viewport);
-                    self.view_center.x += before.x - after.x;
-                    self.view_center.y += before.y - after.y;
-                }
+            // Trackpad pinch zoom takes precedence; fall back to scroll-wheel zoom.
+            let zoom_delta = ui.input(|input| input.zoom_delta());
+            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+            if response.hovered() && (zoom_delta != 1.0 || scroll.abs() > 0.01) {
+                self.fit_animation = None;
+                let pointer = pointer.unwrap_or_else(|| viewport.center());
+                let before = self.world_at(pointer, viewport);
+                let factor = if zoom_delta != 1.0 {
+                    zoom_delta
+                } else {
+                    (scroll * 0.0015).exp()
+                };
+                self.zoom = (self.zoom * factor).clamp(0.08, 4.0);
+                let after = self.world_at(pointer, viewport);
+                self.view_center.x += before.x - after.x;
+                self.view_center.y += before.y - after.y;
+            }
 
-                self.handle_canvas_input(ui, &response, viewport);
+            self.handle_canvas_input(ui, &response, viewport);
 
-                self.paint_grid(&painter, viewport);
-                self.paint_edges(&painter, viewport);
-                self.paint_nodes(ui.ctx(), &painter, viewport, now);
-                self.show_editor(ui, viewport);
-                self.paint_status(&painter, viewport);
-            });
+            self.paint_grid(&painter, viewport);
+            self.paint_edges(&painter, viewport);
+            self.paint_nodes(ui.ctx(), &painter, viewport, now);
+            self.show_editor(ui, viewport);
+            self.paint_status(&painter, viewport);
+        });
     }
 
     fn handle_canvas_input(
@@ -2722,6 +3400,15 @@ impl MappamenteApp {
 
 impl eframe::App for MappamenteApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // File-system events only reach `check_external_changes` when a frame
+        // runs. Keep a slow heartbeat while a document is open so an external
+        // edit is surfaced even when the pointer and keyboard are idle.
+        if self.path.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(REVISION_POLL_INTERVAL_MS));
+        }
+        // Export results are applied here, on the UI thread, once per frame.
+        self.poll_export(ui.ctx());
         // Recovery is deferred until the editor is visible, so a pending
         // candidate is not lost while the launcher is on screen.
         if self.screen == Screen::Editor {
@@ -2764,7 +3451,7 @@ impl eframe::App for MappamenteApp {
                 egui::Panel::right("mappamente_ai")
                     .resizable(true)
                     .default_size(380.0)
-                    .min_size(320.0)
+                    .min_size(380.0)
                     .max_size(560.0)
                     .frame(
                         egui::Frame::default()
@@ -2807,33 +3494,31 @@ fn window_title(screen: Screen, label: &str, dirty: bool) -> String {
 }
 
 fn collect_colors(map: &MindMap) -> HashMap<String, Color32> {
-    fn walk(node: &Node, out: &mut HashMap<String, Color32>) {
+    let mut out = HashMap::with_capacity(map.node_count());
+    let mut stack = vec![&map.root];
+    while let Some(node) = stack.pop() {
         if let Some(value) = &node.color
             && let Some([r, g, b, a]) = parse_hex(value)
         {
             out.insert(node.id.clone(), Color32::from_rgba_unmultiplied(r, g, b, a));
         }
-        for child in &node.children {
-            walk(child, out);
-        }
+        stack.extend(node.children.iter());
     }
-    let mut out = HashMap::with_capacity(map.node_count());
-    walk(&map.root, &mut out);
     out
 }
 
 /// Maps every node to the index of its first-level branch.
 fn collect_branches(map: &MindMap) -> HashMap<String, usize> {
-    fn walk(node: &Node, branch: usize, out: &mut HashMap<String, usize>) {
-        for child in &node.children {
-            out.insert(child.id.clone(), branch);
-            walk(child, branch, out);
-        }
-    }
     let mut out = HashMap::with_capacity(map.node_count());
     for (branch, child) in map.root.children.iter().enumerate() {
         out.insert(child.id.clone(), branch);
-        walk(child, branch, &mut out);
+        let mut stack = vec![child];
+        while let Some(node) = stack.pop() {
+            for descendant in &node.children {
+                out.insert(descendant.id.clone(), branch);
+                stack.push(descendant);
+            }
+        }
     }
     out
 }
@@ -2993,8 +3678,10 @@ fn now_ms() -> u64 {
         .map_or(0, |duration| duration.as_millis() as u64)
 }
 
-fn saved_modified_at(path: &std::path::Path) -> anyhow::Result<u64> {
-    Ok(io::json::modified_at(path)?)
+/// Non-blocking revision peek for the periodic watcher/poll paths. A busy
+/// lock yields `Ok(None)` and must not be mistaken for an external change.
+fn try_saved_modified_at(path: &std::path::Path) -> anyhow::Result<Option<u64>> {
+    Ok(io::json::try_modified_at(path)?)
 }
 
 /// Human-readable age of a recovery snapshot. `recovered_at` is an absolute
@@ -3192,6 +3879,17 @@ impl IconCanvas {
 mod tests {
     use super::*;
 
+    /// Isolated config directory for one test. No process environment is
+    /// touched, so tests stay independent when run in parallel.
+    fn test_config() -> Option<ConfigDir> {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-test-config-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        Some(ConfigDir::new(directory))
+    }
+
     #[test]
     fn sanitizes_file_names() {
         assert_eq!(sanitize_file_name("My map"), "My map");
@@ -3248,6 +3946,48 @@ mod tests {
     }
 
     #[test]
+    fn ai_panel_reserves_space_for_the_canvas() {
+        for (screen_width, expected_canvas) in [(800.0, 420.0), (1000.0, 620.0), (1400.0, 1020.0)] {
+            let context = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(screen_width, 600.0),
+                )),
+                max_texture_side: Some(8192),
+                ..Default::default()
+            };
+            let mut panel_width = 0.0;
+            let mut canvas_width = 0.0;
+            let mut output = context.run_ui(raw, |ui| {
+                let full_width = ui.available_width();
+                let panel = egui::Panel::right("test_ai_panel")
+                    .resizable(true)
+                    .default_size(380.0)
+                    .min_size(380.0)
+                    .max_size(560.0)
+                    .show(ui, |ui| {
+                        ui.label("panel");
+                    });
+                panel_width = panel.response.rect.width();
+                egui::Frame::default().show(ui, |ui| {
+                    canvas_width = ui.available_width();
+                });
+                assert!(canvas_width < full_width);
+            });
+            output.textures_delta.clear();
+            assert!(
+                (panel_width - 380.0).abs() < 1.0,
+                "screen={screen_width} panel={panel_width} canvas={canvas_width}"
+            );
+            assert!(
+                (canvas_width - expected_canvas).abs() < 1.0,
+                "screen={screen_width} panel={panel_width} canvas={canvas_width}"
+            );
+        }
+    }
+
+    #[test]
     fn launcher_column_never_exceeds_the_window() {
         assert_eq!(launcher_column_width(1_500.0), LAUNCHER_COLUMN_MAX_WIDTH);
         assert_eq!(launcher_column_width(480.0), 480.0);
@@ -3256,9 +3996,896 @@ mod tests {
         assert_eq!(launcher_column_width(-1.0), 0.0);
     }
 
+    fn ai_add_preview(map: &MindMap, root: &str, text: &str) -> mappamente_ai::PlanPreview {
+        use mappamente_ai::{MapAction, Plan, build_preview};
+        let plan = Plan {
+            reply: "Fatto".to_owned(),
+            actions: vec![MapAction::AddNode {
+                parent_id: root.to_owned(),
+                text: text.to_owned(),
+                index: None,
+                temp_id: None,
+                note: None,
+                color: None,
+                collapsed: None,
+            }],
+        };
+        build_preview(map, &plan).unwrap()
+    }
+
+    fn document_temp_dir(label: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-ai-doc-{label}-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    fn saved_document_app(label: &str) -> (MappamenteApp, PathBuf, PathBuf) {
+        let directory = document_temp_dir(label);
+        let path = directory.join("map.mappa");
+        let map = MindMap::new("Original", "Root");
+        io::json::save(&path, &map).unwrap();
+        let app = MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        (app, directory, path)
+    }
+
+    fn ai_document_preview(title: &str) -> mappamente_ai::PlanPreview {
+        use mappamente_ai::{MapAction, Plan, build_preview};
+        let base = MindMap::new("Blank", "Root");
+        let root = base.root.id.clone();
+        let plan = Plan {
+            reply: "Documento pronto".to_owned(),
+            actions: vec![
+                MapAction::SetTitle {
+                    title: title.to_owned(),
+                },
+                MapAction::AddNode {
+                    parent_id: root,
+                    text: "Generated".to_owned(),
+                    index: None,
+                    temp_id: None,
+                    note: None,
+                    color: None,
+                    collapsed: None,
+                },
+            ],
+        };
+        build_preview(&base, &plan).unwrap()
+    }
+
+    #[test]
+    fn ai_confirm_applies_the_preview_as_one_undo_step() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let root = app.map().root.id.clone();
+        let preview = ai_add_preview(app.map(), &root, "From AI");
+        assert_eq!(preview.changes.len(), 1);
+
+        app.ai.set_pending(preview.clone());
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::Edit,
+        });
+
+        assert_eq!(app.editor.map().node_count(), 2);
+        assert!(
+            app.editor
+                .map()
+                .root
+                .children
+                .iter()
+                .any(|node| node.text == "From AI")
+        );
+        assert_eq!(app.editor.undo_depth(), 1);
+
+        assert!(app.editor.undo());
+        assert_eq!(app.editor.map().node_count(), 1);
+        assert!(app.editor.redo());
+        assert_eq!(app.editor.map().node_count(), 2);
+    }
+
+    #[test]
+    fn ai_confirm_applies_every_operation_as_one_undo_step() {
+        use mappamente_ai::{MapAction, Plan, build_preview};
+
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let root = app.map().root.id.clone();
+        let original_text = app.map().root.text.clone();
+        let original_title = app.map().title.clone();
+        let plan = Plan {
+            reply: String::new(),
+            actions: vec![
+                MapAction::AddNode {
+                    parent_id: root.clone(),
+                    text: "Added".to_owned(),
+                    index: None,
+                    temp_id: None,
+                    note: None,
+                    color: None,
+                    collapsed: None,
+                },
+                MapAction::UpdateNode {
+                    node_id: root.clone(),
+                    text: Some("New root".to_owned()),
+                    note: None,
+                    color: None,
+                    collapsed: None,
+                },
+                MapAction::SetTitle {
+                    title: "Renamed".to_owned(),
+                },
+            ],
+        };
+        let preview = build_preview(app.map(), &plan).unwrap();
+        app.ai.set_pending(preview.clone());
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::Edit,
+        });
+
+        let map = app.editor.map();
+        assert_eq!(map.node_count(), 2);
+        assert_eq!(map.root.text, "New root");
+        assert_eq!(map.title, "Renamed");
+        assert_eq!(app.editor.undo_depth(), 1);
+
+        assert!(app.editor.undo());
+        let map = app.editor.map();
+        assert_eq!(map.node_count(), 1);
+        assert_eq!(map.root.text, original_text);
+        assert_eq!(map.title, original_title);
+        assert!(app.editor.redo());
+        assert_eq!(app.editor.map().title, "Renamed");
+    }
+
+    #[test]
+    fn ai_reject_leaves_the_document_identical() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let root = app.map().root.id.clone();
+        let preview = ai_add_preview(app.map(), &root, "From AI");
+        app.ai.set_pending(preview);
+        let before = app.editor.map().clone();
+
+        app.ai.reject_pending();
+
+        assert_eq!(app.editor.map(), &before);
+        assert_eq!(app.editor.undo_depth(), 0);
+        assert!(app.ai.pending().is_none());
+    }
+
+    #[test]
+    fn ai_new_document_creates_an_independent_document() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let before = app.map().clone();
+        let mut preview = ai_document_preview("Nuova mappa AI");
+        preview.expected = before.clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::NewDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::NewDocument,
+        });
+
+        assert_ne!(app.editor.map(), &before);
+        assert_eq!(app.editor.map().title, "Nuova mappa AI");
+        assert!(app.path.is_none());
+        assert!(app.editor.is_dirty());
+        assert_eq!(app.editor.undo_depth(), 0);
+    }
+
+    #[test]
+    fn ai_replace_document_installs_the_preview_result() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let before = app.map().clone();
+        let mut preview = ai_document_preview("Mappa sostitutiva");
+        preview.expected = before.clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::ReplaceDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::ReplaceDocument,
+        });
+
+        assert_ne!(app.editor.map(), &before);
+        assert_eq!(app.editor.map().title, "Mappa sostitutiva");
+        assert!(app.path.is_none());
+        assert_eq!(app.editor.undo_depth(), 0);
+    }
+
+    #[test]
+    fn ai_document_rejection_preserves_the_original_exactly() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let before = app.editor.map().clone();
+        let preview = ai_document_preview("Da scartare");
+
+        for mode in [AiMode::NewDocument, AiMode::ReplaceDocument] {
+            app.ai.set_pending_for_mode(preview.clone(), mode);
+            app.ai.reject_pending();
+            assert_eq!(app.editor.map(), &before);
+            assert!(app.ai.pending().is_none());
+            assert_eq!(app.editor.undo_depth(), 0);
+        }
+    }
+
+    #[test]
+    fn new_document_keeps_a_clean_saved_source_untouched() {
+        let (mut app, directory, path) = saved_document_app("clean-new");
+        let original = std::fs::read(&path).unwrap();
+        let mut preview = ai_document_preview("Generated clean");
+        preview.expected = app.map().clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::NewDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::NewDocument,
+        });
+
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(app.path.is_none());
+        assert_eq!(app.editor.map().title, "Generated clean");
+        assert!(app.editor.is_dirty());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn new_document_saves_a_dirty_saved_source_before_switching() {
+        let (mut app, directory, path) = saved_document_app("dirty-saved");
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| map.set_text(&root, "Saved edit").map(|_| ()));
+        let mut preview = ai_document_preview("Generated after save");
+        preview.expected = app.map().clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::NewDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::NewDocument,
+        });
+
+        let saved = io::json::load(&path).unwrap();
+        assert_eq!(saved.root.text, "Saved edit");
+        assert!(app.path.is_none());
+        assert_eq!(app.editor.map().title, "Generated after save");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn new_document_prompts_save_as_for_a_dirty_pathless_source() {
+        let (mut app, directory, _) = saved_document_app("dirty-pathless");
+        let save_as = directory.join("source.mappa");
+        app.path = None;
+        app.base_revision = None;
+        app.last_seen_revision = None;
+        app.save_as_override = Some(save_as.clone());
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| {
+            map.set_text(&root, "Pathless edit").map(|_| ())
+        });
+        let mut preview = ai_document_preview("Generated pathless");
+        preview.expected = app.map().clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::NewDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::NewDocument,
+        });
+
+        assert!(save_as.exists());
+        assert_eq!(io::json::load(&save_as).unwrap().root.text, "Pathless edit");
+        assert!(app.path.is_none());
+        assert_eq!(app.editor.map().title, "Generated pathless");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn new_document_does_not_switch_when_save_is_cancelled_or_fails() {
+        let (mut app, directory, _) = saved_document_app("cancel-save");
+        app.path = None;
+        app.base_revision = None;
+        app.last_seen_revision = None;
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| map.set_text(&root, "Unsaved").map(|_| ()));
+        let before = app.editor.map().clone();
+        let mut preview = ai_document_preview("Must not appear");
+        preview.expected = before.clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::NewDocument);
+        app.save_as_cancel = true;
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::NewDocument,
+        });
+
+        assert_eq!(app.editor.map(), &before);
+        assert!(app.editor.is_dirty());
+        assert!(app.error.is_some());
+        assert!(app.ai.pending().is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn new_document_does_not_switch_when_save_fails() {
+        let (mut app, directory, _) = saved_document_app("failed-save");
+        let blocked = directory.join("blocked.mappa");
+        std::fs::create_dir(&blocked).unwrap();
+        app.path = Some(blocked.clone());
+        app.base_revision = None;
+        app.last_seen_revision = None;
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| {
+            map.set_text(&root, "Unsaved failure").map(|_| ())
+        });
+        let before = app.editor.map().clone();
+        let mut preview = ai_document_preview("Must not appear after failure");
+        preview.expected = before.clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::NewDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::NewDocument,
+        });
+
+        assert_eq!(app.editor.map(), &before);
+        assert!(app.editor.is_dirty());
+        assert!(app.error.is_some());
+        assert_eq!(app.path.as_deref(), Some(blocked.as_path()));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replace_document_preserves_dirty_source_before_replacing() {
+        let (mut app, directory, path) = saved_document_app("replace-dirty");
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| {
+            map.set_text(&root, "Dirty source").map(|_| ())
+        });
+        let mut preview = ai_document_preview("Replacement after dirty");
+        preview.expected = app.map().clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::ReplaceDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::ReplaceDocument,
+        });
+
+        let saved = io::json::load(&path).unwrap();
+        assert_eq!(saved.root.text, "Dirty source");
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert_eq!(app.base_revision, Some(saved.modified_at));
+        assert_eq!(app.editor.map().title, "Replacement after dirty");
+        assert!(app.autosave_suspended);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replace_document_preserves_path_and_does_not_write_until_save() {
+        let (mut app, directory, path) = saved_document_app("replace-path");
+        let original = std::fs::read(&path).unwrap();
+        let old_base = app.base_revision;
+        let mut preview = ai_document_preview("Replacement");
+        preview.expected = app.map().clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::ReplaceDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::ReplaceDocument,
+        });
+
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert_eq!(app.base_revision, old_base);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(app.editor.is_dirty());
+        assert!(app.autosave_suspended);
+
+        app.last_edit_time_ms = now_ms().saturating_sub(AUTOSAVE_DELAY_MS + 1_000);
+        app.last_autosave_time_ms = now_ms().saturating_sub(AUTOSAVE_INTERVAL_MS + 1_000);
+        app.autosave();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        app.save();
+        assert!(!app.editor.is_dirty());
+        assert!(!app.autosave_suspended);
+        assert_ne!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replace_document_can_be_saved_to_a_new_path() {
+        let (mut app, directory, path) = saved_document_app("replace-save-as");
+        let original = std::fs::read(&path).unwrap();
+        let mut preview = ai_document_preview("Replacement Save As");
+        preview.expected = app.map().clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::ReplaceDocument);
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::ReplaceDocument,
+        });
+
+        let new_path = directory.join("replacement.mappa");
+        app.save_as_override = Some(new_path.clone());
+        assert!(app.save_as());
+        assert_eq!(app.path.as_deref(), Some(new_path.as_path()));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(
+            io::json::load(&new_path).unwrap().title,
+            "Replacement Save As"
+        );
+        assert!(!app.editor.is_dirty());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replace_document_rejects_an_external_revision_change() {
+        let (mut app, directory, path) = saved_document_app("replace-conflict");
+        let mut preview = ai_document_preview("Replacement conflict");
+        preview.expected = app.map().clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::ReplaceDocument);
+
+        let external = MindMap::new("External", "External root");
+        io::json::save(&path, &external).unwrap();
+        let before = app.editor.map().clone();
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::ReplaceDocument,
+        });
+
+        assert_eq!(app.editor.map(), &before);
+        assert_eq!(io::json::load(&path).unwrap().title, "External");
+        assert!(app.error.is_some());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replace_document_clean_markdown_keeps_its_source_path() {
+        let directory = markdown_temp_dir("replace-clean-md");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let original = std::fs::read(&path).unwrap();
+        let mut preview = ai_document_preview("Replacement over Markdown");
+        preview.expected = app.map().clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::ReplaceDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::ReplaceDocument,
+        });
+
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(app.editor.map().title, "Replacement over Markdown");
+        assert!(app.editor.is_dirty());
+        assert!(app.autosave_suspended);
+        assert!(app.error.is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replace_document_preserves_a_json_path_and_source() {
+        let directory = markdown_temp_dir("replace-json");
+        let path = directory.join("map.json");
+        io::json::save(&path, &MindMap::new("Original JSON", "Root")).unwrap();
+        let mut app =
+            MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        let original = std::fs::read(&path).unwrap();
+        let mut preview = ai_document_preview("JSON replacement");
+        preview.expected = app.map().clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::ReplaceDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::ReplaceDocument,
+        });
+
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(app.editor.map().title, "JSON replacement");
+        assert!(app.editor.is_dirty());
+        assert!(app.autosave_suspended);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replace_document_dirty_markdown_saves_native_before_replacing() {
+        let directory = markdown_temp_dir("replace-dirty-md");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| {
+            map.set_text(&root, "Dirty Markdown").map(|_| ())
+        });
+        let native = directory.join("saved.mappa");
+        app.save_as_override = Some(native.clone());
+        let original_markdown = std::fs::read(&path).unwrap();
+        let mut preview = ai_document_preview("Replacement after Markdown save");
+        preview.expected = app.map().clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::ReplaceDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::ReplaceDocument,
+        });
+
+        assert_eq!(app.path.as_deref(), Some(native.as_path()));
+        assert_eq!(io::json::load(&native).unwrap().root.text, "Dirty Markdown");
+        assert_eq!(std::fs::read(&path).unwrap(), original_markdown);
+        assert_eq!(app.editor.map().title, "Replacement after Markdown save");
+        assert!(app.autosave_suspended);
+        assert!(app.error.is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replace_document_markdown_cancellation_keeps_the_source() {
+        let directory = markdown_temp_dir("replace-cancel-md");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| {
+            map.set_text(&root, "Unsaved Markdown").map(|_| ())
+        });
+        let original_markdown = std::fs::read(&path).unwrap();
+        let before = app.editor.map().clone();
+        let mut preview = ai_document_preview("Must not replace");
+        preview.expected = before.clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::ReplaceDocument);
+        app.save_as_cancel = true;
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::ReplaceDocument,
+        });
+
+        assert_eq!(app.editor.map(), &before);
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert_eq!(std::fs::read(&path).unwrap(), original_markdown);
+        assert!(app.editor.is_dirty());
+        assert!(app.error.is_some());
+        assert!(app.ai.pending().is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replace_document_markdown_save_error_keeps_the_source() {
+        let directory = markdown_temp_dir("replace-error-md");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| {
+            map.set_text(&root, "Must stay local").map(|_| ())
+        });
+        let blocked = directory.join("blocked.mappa");
+        std::fs::create_dir(&blocked).unwrap();
+        app.save_as_override = Some(blocked);
+        let original_markdown = std::fs::read(&path).unwrap();
+        let before = app.editor.map().clone();
+        let mut preview = ai_document_preview("Must not replace after error");
+        preview.expected = before.clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::ReplaceDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::ReplaceDocument,
+        });
+
+        assert_eq!(app.editor.map(), &before);
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert_eq!(std::fs::read(&path).unwrap(), original_markdown);
+        assert!(app.editor.is_dirty());
+        assert!(app.error.is_some());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replace_document_markdown_preserves_a_pending_inline_edit() {
+        let directory = markdown_temp_dir("replace-pending-md");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        begin_pending_edit(&mut app, "Pending Markdown edit");
+        let before = app.editor.map().clone();
+        let mut preview = ai_document_preview("Must not replace pending");
+        preview.expected = before.clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::ReplaceDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::ReplaceDocument,
+        });
+
+        assert_eq!(app.map().root.text, "Pending Markdown edit");
+        assert_ne!(app.map().title, "Must not replace pending");
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert!(app.editor.is_dirty());
+        assert!(app.editing.is_none());
+        assert!(app.error.is_some());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replace_document_clean_markdown_rejects_a_source_change() {
+        let directory = markdown_temp_dir("replace-changed-md");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let mut preview = ai_document_preview("Stale Markdown replacement");
+        preview.expected = app.map().clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::ReplaceDocument);
+        let before = app.editor.map().clone();
+        std::fs::write(&path, "- Root\n  - External change\n").unwrap();
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::ReplaceDocument,
+        });
+
+        assert_eq!(app.editor.map(), &before);
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert!(app.error.is_some());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn new_document_from_clean_markdown_keeps_the_source_untouched() {
+        let directory = markdown_temp_dir("new-clean-md");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let original = std::fs::read(&path).unwrap();
+        let mut preview = ai_document_preview("Generated from Markdown");
+        preview.expected = app.map().clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::NewDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::NewDocument,
+        });
+
+        assert!(app.path.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(app.editor.map().title, "Generated from Markdown");
+        assert!(app.editor.is_dirty());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn new_document_from_dirty_markdown_saves_native_first() {
+        let directory = markdown_temp_dir("new-dirty-md");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| {
+            map.set_text(&root, "Dirty source Markdown").map(|_| ())
+        });
+        let native = directory.join("saved-source.mappa");
+        app.save_as_override = Some(native.clone());
+        let original_markdown = std::fs::read(&path).unwrap();
+        let mut preview = ai_document_preview("Generated after Markdown save");
+        preview.expected = app.map().clone();
+        app.ai
+            .set_pending_for_mode(preview.clone(), AiMode::NewDocument);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::NewDocument,
+        });
+
+        assert!(app.path.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), original_markdown);
+        assert_eq!(
+            io::json::load(&native).unwrap().root.text,
+            "Dirty source Markdown"
+        );
+        assert_eq!(app.editor.map().title, "Generated after Markdown save");
+        assert!(app.editor.is_dirty());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn document_preview_is_rejected_after_the_source_changes() {
+        for mode in [AiMode::NewDocument, AiMode::ReplaceDocument] {
+            let (mut app, directory, _) = saved_document_app("stale-document");
+            let mut preview = ai_document_preview("Stale result");
+            preview.expected = app.map().clone();
+            app.ai.set_pending_for_mode(preview.clone(), mode);
+            let root = app.map().root.id.clone();
+            app.apply("edit", |map| map.set_text(&root, "Changed").map(|_| ()));
+            let before = app.editor.map().clone();
+
+            app.handle_ai_action(AiPanelAction::Confirm { preview, mode });
+
+            assert_eq!(app.editor.map(), &before);
+            assert!(app.error.is_some());
+            assert!(app.ai.pending().is_none());
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn replacing_the_document_invalidates_an_in_flight_ai_request() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let document_a = app.map().clone();
+        app.ai.mark_request_in_flight(&document_a);
+
+        app.apply_loaded_map(MindMap::new("Documento B", "Root B"));
+
+        assert!(!app.ai.is_busy());
+        assert!(app.ai.pending().is_none());
+        assert_eq!(app.editor.map().title, "Documento B");
+    }
+
+    #[test]
+    fn ai_confirm_twice_does_not_duplicate_changes() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let root = app.map().root.id.clone();
+        let preview = ai_add_preview(app.map(), &root, "From AI");
+        app.ai.set_pending(preview.clone());
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview: preview.clone(),
+            mode: AiMode::Edit,
+        });
+        // A repeated confirm is a stale preview and must be refused.
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::Edit,
+        });
+
+        assert_eq!(app.editor.map().node_count(), 2);
+        assert_eq!(app.editor.undo_depth(), 1);
+    }
+
+    #[test]
+    fn stale_ai_preview_is_rejected_and_manual_changes_survive() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let root = app.map().root.id.clone();
+        let preview = ai_add_preview(app.map(), &root, "From AI");
+        app.ai.set_pending(preview.clone());
+
+        app.apply("manual", |map| map.set_text(&root, "Manual").map(|_| ()));
+        let before = app.editor.map().clone();
+        let depth = app.editor.undo_depth();
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::Edit,
+        });
+
+        assert_eq!(app.editor.map(), &before);
+        assert_eq!(app.editor.map().root.text, "Manual");
+        assert_eq!(app.editor.undo_depth(), depth);
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("cambiata"))
+        );
+
+        // A new preview taken from the current document can be confirmed.
+        let fresh = ai_add_preview(app.editor.map(), &root, "From AI");
+        app.ai.set_pending(fresh.clone());
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview: fresh,
+            mode: AiMode::Edit,
+        });
+        assert!(
+            app.editor
+                .map()
+                .root
+                .children
+                .iter()
+                .any(|node| node.text == "From AI")
+        );
+    }
+
+    #[test]
+    fn ai_preview_remains_valid_after_an_exact_undo() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let root = app.map().root.id.clone();
+        let preview = ai_add_preview(app.map(), &root, "From AI");
+        app.ai.set_pending(preview.clone());
+
+        app.apply("manual", |map| map.set_text(&root, "Manual").map(|_| ()));
+        assert!(app.editor.undo());
+        assert_eq!(app.editor.map(), &preview.expected);
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::Edit,
+        });
+        assert_eq!(app.editor.map().node_count(), 2);
+    }
+
+    #[test]
+    fn ai_preview_is_rejected_after_redo() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let root = app.map().root.id.clone();
+        let preview = ai_add_preview(app.map(), &root, "From AI");
+
+        app.apply("manual", |map| map.set_text(&root, "Manual").map(|_| ()));
+        assert!(app.editor.undo());
+        assert!(app.editor.redo());
+        let before = app.editor.map().clone();
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::Edit,
+        });
+        assert_eq!(app.editor.map(), &before);
+        assert_eq!(app.editor.map().root.text, "Manual");
+    }
+
+    #[test]
+    fn ai_preview_is_cleared_on_reload_and_document_replacement() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let root = app.map().root.id.clone();
+        app.ai
+            .set_pending(ai_add_preview(app.map(), &root, "From AI"));
+
+        let replacement = MindMap::new("Other", "Other root");
+        app.apply_loaded_map(replacement.clone());
+        assert!(app.ai.pending().is_none());
+        assert_eq!(app.editor.map(), &replacement);
+
+        let other_root = app.editor.map().root.id.clone();
+        app.ai
+            .set_pending(ai_add_preview(app.editor.map(), &other_root, "Again"));
+        app.replace_document(MindMap::new("New", "New root"));
+        assert!(app.ai.pending().is_none());
+    }
+
+    #[test]
+    fn ai_confirm_revalidates_the_plan_without_partial_changes() {
+        use mappamente_ai::{MapAction, Plan, PlanPreview};
+
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let before = app.editor.map().clone();
+        let plan = Plan {
+            reply: "Fatto".to_owned(),
+            actions: vec![MapAction::AddNode {
+                parent_id: "n_missing".to_owned(),
+                text: "Orphan".to_owned(),
+                index: None,
+                temp_id: None,
+                note: None,
+                color: None,
+                collapsed: None,
+            }],
+        };
+        let preview = PlanPreview {
+            reply: plan.reply.clone(),
+            plan,
+            changes: Vec::new(),
+            expected: before.clone(),
+            result: before.clone(),
+        };
+        app.ai.set_pending(preview.clone());
+
+        app.handle_ai_action(AiPanelAction::Confirm {
+            preview,
+            mode: AiMode::Edit,
+        });
+
+        assert_eq!(app.editor.map(), &before);
+        assert_eq!(app.editor.undo_depth(), 0);
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("non valide"))
+        );
+    }
+
     #[test]
     fn startup_selects_launcher_or_editor_and_reports_bad_paths() {
-        let app = MappamenteApp::new(None, Some("dark".to_owned()));
+        let app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
         assert_eq!(app.screen, Screen::Launcher);
         assert!(app.path.is_none());
         assert!(app.error.is_none());
@@ -3271,7 +4898,11 @@ mod tests {
             std::process::id(),
             fastrand::u64(..)
         ));
-        let app = MappamenteApp::new(Some(missing.clone()), Some("dark".to_owned()));
+        let app = MappamenteApp::new(
+            Some(missing.clone()),
+            Some("dark".to_owned()),
+            test_config(),
+        );
         assert_eq!(app.screen, Screen::Launcher);
         assert!(app.path.is_none());
         assert!(
@@ -3279,6 +4910,202 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("Could not open"))
         );
+    }
+
+    #[test]
+    fn restoring_recovery_keeps_the_on_disk_revision_as_base() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-recovery-base-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("map.mappa");
+        let saved = MindMap::new("Saved", "On disk");
+        io::json::save(&path, &saved).unwrap();
+        let saved_revision = io::json::modified_at(&path).unwrap();
+
+        let mut recovered = MindMap::new("Recovered", "From snapshot");
+        recovered
+            .add_child(&recovered.root.id.clone(), "Unsaved")
+            .unwrap();
+        // The recovery envelope must be newer than the saved revision even
+        // when both documents are created within the same millisecond.
+        recovered.touch();
+        io::recovery::write_recovery(&path, &recovered).unwrap();
+
+        let app = MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        let candidate = app
+            .pending_recovery
+            .clone()
+            .expect("the recovery candidate should be pending");
+        let mut app = app;
+        app.restore_recovery(candidate);
+
+        assert_eq!(app.base_revision, Some(saved_revision));
+        assert_eq!(app.last_seen_revision, Some(saved_revision));
+        assert_eq!(app.editor.map().title, "Recovered");
+        assert!(app.editor.is_dirty());
+        assert!(app.autosave_suspended);
+        app.check_external_changes();
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("Recovered")),
+            "unexpected error: {:?}",
+            app.error
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn recovery_restored_after_an_external_change_keeps_the_old_base() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-recovery-race-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("map.mappa");
+        let saved = MindMap::new("Saved", "On disk");
+        io::json::save(&path, &saved).unwrap();
+        let saved_revision = io::json::modified_at(&path).unwrap();
+
+        let recovered = MindMap::new("Recovered", "From snapshot");
+        io::recovery::write_recovery(&path, &recovered).unwrap();
+
+        let app = MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        let candidate = app
+            .pending_recovery
+            .clone()
+            .expect("the recovery candidate should be pending");
+        // The file changes while the recovery prompt is open.
+        let mut newer = MindMap::new("Newer", "External");
+        newer.modified_at = saved_revision + 1_000;
+        io::json::save(&path, &newer).unwrap();
+        let newer_revision = io::json::modified_at(&path).unwrap();
+        assert!(newer_revision > saved_revision);
+
+        let mut app = app;
+        app.restore_recovery(candidate);
+
+        assert_eq!(app.base_revision, Some(saved_revision));
+        assert_eq!(app.last_seen_revision, Some(newer_revision));
+        assert!(app.autosave_suspended);
+        assert_eq!(app.editor.map().title, "Recovered");
+        assert!(app.editor.is_dirty());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_recovery_restore_uses_the_snapshot_source_revision() {
+        let directory = markdown_temp_dir("recovery-md-base");
+        let path = directory.join("map.md");
+        std::fs::write(&path, "- Root\n  - Saved\n").unwrap();
+        let source_revision = io::content_revision(&path).unwrap();
+        let mut recovered = MindMap::new("Recovered", "Root");
+        recovered
+            .add_child(&recovered.root.id.clone(), "Unsaved")
+            .unwrap();
+        io::recovery::write_recovery_with_source_revision(&path, &recovered, Some(source_revision))
+            .unwrap();
+
+        let app = MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        let candidate = app
+            .pending_recovery
+            .clone()
+            .expect("the Markdown recovery should be pending");
+        assert_eq!(candidate.source_revision, Some(source_revision));
+        let mut app = app;
+        app.restore_recovery(candidate);
+
+        assert_eq!(app.base_revision, Some(source_revision));
+        assert_eq!(app.last_seen_revision, Some(source_revision));
+        assert_eq!(app.editor.map().title, "Recovered");
+        assert!(app.editor.is_dirty());
+        assert!(app.autosave_suspended);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_recovery_restored_after_a_source_change_keeps_the_old_base() {
+        let directory = markdown_temp_dir("recovery-md-race");
+        let path = directory.join("map.md");
+        std::fs::write(&path, "- Root\n  - Saved\n").unwrap();
+        let old_revision = io::content_revision(&path).unwrap();
+        let recovered = MindMap::new("Recovered", "Root");
+        io::recovery::write_recovery_with_source_revision(&path, &recovered, Some(old_revision))
+            .unwrap();
+
+        let app = MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        let candidate = app
+            .pending_recovery
+            .clone()
+            .expect("the Markdown recovery should be pending");
+        // The source changes while the recovery prompt is open.
+        std::fs::write(&path, "- Root\n  - External change\n").unwrap();
+        let new_revision = io::content_revision(&path).unwrap();
+        assert_ne!(old_revision, new_revision);
+
+        let mut app = app;
+        app.restore_recovery(candidate);
+
+        assert_eq!(app.base_revision, Some(old_revision));
+        assert_eq!(app.last_seen_revision, Some(new_revision));
+        assert_eq!(app.editor.map().title, "Recovered");
+        assert!(app.editor.is_dirty());
+        assert!(app.autosave_suspended);
+
+        app.conflict_choice = Some(rfd::MessageDialogResult::No);
+        app.last_revision_poll_ms = now_ms().saturating_sub(REVISION_POLL_INTERVAL_MS + 1_000);
+        app.check_external_changes();
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("Your local changes are kept")),
+            "unexpected error: {:?}",
+            app.error
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_recovery_snapshot_uses_the_current_source_revision() {
+        let directory = markdown_temp_dir("recovery-md-write");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| {
+            map.set_text(&root, "Dirty Markdown").map(|_| ())
+        });
+        let base = app.base_revision.expect("Markdown base revision");
+        app.last_recovery_time_ms = now_ms().saturating_sub(RECOVERY_INTERVAL_MS + 1_000);
+        app.write_recovery_snapshot();
+
+        let candidate = io::recovery::read_recovery(&path)
+            .unwrap()
+            .expect("the Markdown recovery should be readable");
+        assert_eq!(candidate.source_revision, Some(base));
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_recovery_snapshot_is_ignored_after_an_undetected_source_change() {
+        let directory = markdown_temp_dir("recovery-md-stale-write");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| {
+            map.set_text(&root, "Local Markdown").map(|_| ())
+        });
+        // The source changes before the snapshot is written. The snapshot must
+        // keep the base of the in-memory document, not the new source hash.
+        std::fs::write(&path, "- Root\n  - External before snapshot\n").unwrap();
+        app.last_recovery_time_ms = now_ms().saturating_sub(RECOVERY_INTERVAL_MS + 1_000);
+        app.write_recovery_snapshot();
+
+        assert!(io::recovery::read_recovery(&path).unwrap().is_none());
+
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -3294,7 +5121,7 @@ mod tests {
         mappamente_core::io::recovery::write_recovery(&path, &map).unwrap();
         assert!(!path.exists());
 
-        let app = MappamenteApp::new(Some(path), Some("dark".to_owned()));
+        let app = MappamenteApp::new(Some(path), Some("dark".to_owned()), test_config());
         assert_eq!(app.screen, Screen::Editor);
         assert!(app.pending_recovery.is_some());
         assert!(app.error.is_some());
@@ -3304,7 +5131,7 @@ mod tests {
 
     #[test]
     fn showing_launcher_preserves_the_editor_and_its_unsaved_state() {
-        let mut app = MappamenteApp::new(None, Some("dark".to_owned()));
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
         app.new_map();
         assert_eq!(app.screen, Screen::Editor);
         assert!(app.editor.is_dirty());
@@ -3323,6 +5150,87 @@ mod tests {
     }
 
     #[test]
+    fn recovery_is_offered_when_only_text_was_typed() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-recovery-typed-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("map.mappa");
+        let saved = MindMap::new("Map", "Original");
+        mappamente_core::io::json::save(&path, &saved).unwrap();
+
+        let mut app =
+            MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        let root = app.map().root.id.clone();
+        app.editing = Some(EditingState {
+            id: root.clone(),
+            buffer: "Typed but not committed".to_owned(),
+            is_new: false,
+            focus: false,
+        });
+        app.last_recovery_time_ms = now_ms().saturating_sub(RECOVERY_INTERVAL_MS + 1_000);
+        app.write_recovery_snapshot();
+
+        let candidate = mappamente_core::io::recovery::read_recovery(&path)
+            .unwrap()
+            .expect("a typed-but-uncommitted edit must produce a recovery candidate");
+        assert_eq!(candidate.map.root.text, "Typed but not committed");
+        assert_eq!(app.map().root.text, "Original");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn recovery_is_offered_when_text_was_committed() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-recovery-committed-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("map.mappa");
+        mappamente_core::io::json::save(&path, &MindMap::new("Map", "Original")).unwrap();
+
+        let mut app =
+            MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        let root = app.map().root.id.clone();
+        app.apply("commit", |map| map.set_text(&root, "Committed").map(|_| ()));
+        app.last_recovery_time_ms = now_ms().saturating_sub(RECOVERY_INTERVAL_MS + 1_000);
+        app.write_recovery_snapshot();
+
+        let candidate = mappamente_core::io::recovery::read_recovery(&path)
+            .unwrap()
+            .expect("a committed edit must still produce a recovery candidate");
+        assert_eq!(candidate.map.root.text, "Committed");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn recovery_snapshot_is_not_written_without_changes() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-recovery-clean-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("map.mappa");
+        mappamente_core::io::json::save(&path, &MindMap::new("Map", "Original")).unwrap();
+
+        let mut app =
+            MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        app.last_recovery_time_ms = now_ms().saturating_sub(RECOVERY_INTERVAL_MS + 1_000);
+        app.write_recovery_snapshot();
+
+        assert!(
+            mappamente_core::io::recovery::read_recovery(&path)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
     fn recovery_snapshot_includes_uncommitted_text() {
         let directory = std::env::temp_dir().join(format!(
             "mappamente-recovery-text-{}-{}",
@@ -3333,7 +5241,8 @@ mod tests {
         let path = directory.join("map.mappa");
         mappamente_core::io::json::save(&path, &MindMap::new("Map", "Original")).unwrap();
 
-        let mut app = MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()));
+        let mut app =
+            MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
         let root = app.map().root.id.clone();
         app.apply("commit", |map| {
             map.set_text(&root, "Committed")?;
@@ -3359,6 +5268,316 @@ mod tests {
             "Original"
         );
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    fn export_temp_dir(label: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-async-export-{label}-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    #[test]
+    fn export_spawn_returns_before_the_job_finishes() {
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let receiver = spawn_export("PDF", 1, egui::Context::default(), move || {
+            let _ = gate_rx.recv();
+            Ok(None)
+        });
+
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+        gate_tx.send(()).unwrap();
+        let outcome = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(outcome.label, "PDF");
+        assert!(outcome.result.is_ok());
+    }
+
+    #[test]
+    fn export_spawn_preserves_a_pdf_detail() {
+        let receiver = spawn_export("PDF", 6, egui::Context::default(), || {
+            Ok(Some("PDF esportato: 24 pagine (4×6)".to_owned()))
+        });
+
+        let outcome = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            outcome.result.unwrap().as_deref(),
+            Some("PDF esportato: 24 pagine (4×6)")
+        );
+    }
+
+    #[test]
+    fn export_spawn_converts_a_worker_panic_to_an_error() {
+        let receiver = spawn_export("PDF", 7, egui::Context::default(), || {
+            panic!("forced export panic");
+        });
+
+        let outcome = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(outcome.result.unwrap_err().contains("errore interno"));
+    }
+
+    #[test]
+    fn export_spawn_reports_failure_without_panicking() {
+        let receiver = spawn_export("JPEG", 2, egui::Context::default(), || {
+            Err("disk full".to_owned())
+        });
+
+        let outcome = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(outcome.result.unwrap_err(), "disk full");
+    }
+
+    #[test]
+    fn consecutive_export_requests_each_report_once() {
+        let first = spawn_export("SVG", 3, egui::Context::default(), || Ok(None));
+        let second = spawn_export("PDF", 3, egui::Context::default(), || Ok(None));
+
+        for receiver in [first, second] {
+            let outcome = receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(outcome.result.is_ok());
+            // The worker may not have dropped its sender yet: both Empty and
+            // Disconnected mean no second outcome was delivered.
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected)
+            ));
+        }
+    }
+
+    #[test]
+    fn export_worker_uses_the_snapshot_not_the_live_document() {
+        let directory = export_temp_dir("snapshot");
+        let path = directory.join("map.svg");
+        let map = MindMap::new("Snapshot", "Original");
+        let snapshot = map.clone();
+        let worker_path = path.clone();
+        let receiver = spawn_export("SVG", 4, egui::Context::default(), move || {
+            export::export_svg(&snapshot, &worker_path)
+                .map(|()| None)
+                .map_err(|error| format!("{error:#}"))
+        });
+
+        let mut live = map;
+        live.edit(|draft| draft.set_text(&draft.root.id.clone(), "Later").map(|_| ()))
+            .unwrap();
+        let outcome = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(outcome.result.is_ok());
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("Original"));
+        assert!(!written.contains("Later"));
+        assert_eq!(live.root.text, "Later");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn pdf_export_notice_reports_pages_scale_and_estimated_text() {
+        let info = export::PdfExportInfo {
+            pages: 24,
+            columns: 4,
+            rows: 6,
+            page_width_pt: 1_190.55,
+            page_height_pt: 841.89,
+            effective_scale: 0.11,
+            text_size_pt: 1.62,
+        };
+
+        let notice = MappamenteApp::pdf_export_notice(&info);
+
+        assert!(notice.contains("24 pagine (4×6)"), "{notice}");
+        assert!(notice.contains("scala 11%"), "{notice}");
+        assert!(notice.contains("testo ~1.6 pt"), "{notice}");
+        assert!(notice.contains("anteprima"), "{notice}");
+    }
+
+    #[test]
+    fn pdf_export_notice_distinguishes_a_readable_single_page() {
+        let info = export::PdfExportInfo {
+            pages: 1,
+            columns: 1,
+            rows: 1,
+            page_width_pt: 136.0,
+            page_height_pt: 86.0,
+            effective_scale: 1.0,
+            text_size_pt: 15.0,
+        };
+
+        let notice = MappamenteApp::pdf_export_notice(&info);
+
+        assert!(notice.contains("1 pagina"), "{notice}");
+        assert!(notice.contains("scala 100%"), "{notice}");
+        assert!(notice.contains("testo ~15.0 pt"), "{notice}");
+        assert!(notice.contains("leggibile"), "{notice}");
+    }
+
+    #[test]
+    fn poll_export_applies_a_successful_outcome_on_the_ui_thread() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let (sender, receiver) = mpsc::channel();
+        app.export_receiver = Some(receiver);
+        app.export_state = ExportState::Running {
+            format: ExportFormat::Pdf,
+        };
+        sender
+            .send(ExportOutcome {
+                epoch: app.export_epoch,
+                label: "PDF",
+                result: Ok(None),
+            })
+            .unwrap();
+
+        app.poll_export(&egui::Context::default());
+
+        assert!(matches!(app.export_state, ExportState::Idle));
+        assert!(app.export_receiver.is_none());
+        assert!(app.error.is_none());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("PDF"))
+        );
+    }
+
+    #[test]
+    fn poll_export_uses_the_worker_detail_for_the_status_message() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let (sender, receiver) = mpsc::channel();
+        app.export_receiver = Some(receiver);
+        app.export_state = ExportState::Running {
+            format: ExportFormat::Pdf,
+        };
+        let detail = "PDF esportato: 24 pagine (4×6)".to_owned();
+        sender
+            .send(ExportOutcome {
+                epoch: app.export_epoch,
+                label: "PDF",
+                result: Ok(Some(detail.clone())),
+            })
+            .unwrap();
+
+        app.poll_export(&egui::Context::default());
+
+        assert_eq!(app.notice.as_deref(), Some(detail.as_str()));
+    }
+
+    #[test]
+    fn poll_export_propagates_failure_to_the_status_message() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let (sender, receiver) = mpsc::channel();
+        app.export_receiver = Some(receiver);
+        app.export_state = ExportState::Running {
+            format: ExportFormat::Jpeg,
+        };
+        sender
+            .send(ExportOutcome {
+                epoch: app.export_epoch,
+                label: "JPEG",
+                result: Err("disk full".to_owned()),
+            })
+            .unwrap();
+
+        app.poll_export(&egui::Context::default());
+
+        assert!(matches!(app.export_state, ExportState::Idle));
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("disk full"))
+        );
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn poll_export_ignores_an_outcome_from_a_replaced_document() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let (sender, receiver) = mpsc::channel();
+        app.export_state = ExportState::Running {
+            format: ExportFormat::Pdf,
+        };
+        let stale_epoch = app.export_epoch;
+        app.reset_export_state();
+        // Install the receiver only after the reset so the epoch guard itself
+        // is exercised even though a real replacement also drops the channel.
+        app.export_receiver = Some(receiver);
+        sender
+            .send(ExportOutcome {
+                epoch: stale_epoch,
+                label: "PDF",
+                result: Ok(None),
+            })
+            .unwrap();
+
+        app.poll_export(&egui::Context::default());
+
+        assert!(matches!(app.export_state, ExportState::Idle));
+        assert!(app.error.is_none());
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn poll_export_does_not_apply_the_same_outcome_twice() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let (sender, receiver) = mpsc::channel();
+        app.export_receiver = Some(receiver);
+        app.export_state = ExportState::Running {
+            format: ExportFormat::Svg,
+        };
+        sender
+            .send(ExportOutcome {
+                epoch: app.export_epoch,
+                label: "SVG",
+                result: Ok(None),
+            })
+            .unwrap();
+
+        app.poll_export(&egui::Context::default());
+        let first = app.notice.clone();
+        app.poll_export(&egui::Context::default());
+
+        assert_eq!(app.notice, first);
+    }
+
+    #[test]
+    fn replacing_the_document_invalidates_the_export_epoch() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        let before = app.export_epoch;
+
+        app.apply_loaded_map(MindMap::new("Other", "Other root"));
+
+        assert_ne!(app.export_epoch, before);
+        assert!(matches!(app.export_state, ExportState::Idle));
+    }
+
+    #[test]
+    fn export_request_is_ignored_while_another_one_is_running() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.export_state = ExportState::Running {
+            format: ExportFormat::Pdf,
+        };
+        let before = app.export_epoch;
+
+        // `export_map` returns before opening a dialog while busy.
+        app.export_map(ExportFormat::Jpeg, &egui::Context::default());
+
+        assert_eq!(app.export_epoch, before);
+        assert_eq!(
+            app.export_state,
+            ExportState::Running {
+                format: ExportFormat::Pdf
+            }
+        );
     }
 
     #[test]
@@ -3407,17 +5626,6 @@ mod tests {
 
     #[test]
     fn failed_save_keeps_path_and_recents_then_valid_save_works() {
-        struct EnvGuard(Option<std::ffi::OsString>);
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                if let Some(value) = self.0.take() {
-                    unsafe { std::env::set_var("APPDATA", value) };
-                }
-            }
-        }
-        let _env = EnvGuard(std::env::var_os("APPDATA"));
-        unsafe { std::env::remove_var("APPDATA") };
-
         let directory = std::env::temp_dir().join(format!(
             "mappamente-save-failure-{}-{}",
             std::process::id(),
@@ -3433,7 +5641,7 @@ mod tests {
         let blocked = directory.join("blocked.mappa");
         std::fs::create_dir_all(&blocked).unwrap();
 
-        let mut app = MappamenteApp::new(Some(a.clone()), Some("dark".to_owned()));
+        let mut app = MappamenteApp::new(Some(a.clone()), Some("dark".to_owned()), test_config());
         let root = app.map().root.id.clone();
         app.apply("edit", |map| {
             map.set_text(&root, "Changed")?;
@@ -3468,17 +5676,6 @@ mod tests {
 
     #[test]
     fn save_as_overwrite_error_keeps_document_state() {
-        struct EnvGuard(Option<std::ffi::OsString>);
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                if let Some(value) = self.0.take() {
-                    unsafe { std::env::set_var("APPDATA", value) };
-                }
-            }
-        }
-        let _env = EnvGuard(std::env::var_os("APPDATA"));
-        unsafe { std::env::remove_var("APPDATA") };
-
         let directory = std::env::temp_dir().join(format!(
             "mappamente-save-overwrite-{}-{}",
             std::process::id(),
@@ -3492,7 +5689,7 @@ mod tests {
         std::fs::create_dir_all(&occupied).unwrap();
         mappamente_core::io::json::save(&a, &MindMap::new("Map", "Original")).unwrap();
 
-        let mut app = MappamenteApp::new(Some(a.clone()), Some("dark".to_owned()));
+        let mut app = MappamenteApp::new(Some(a.clone()), Some("dark".to_owned()), test_config());
         let root = app.map().root.id.clone();
         app.apply("edit", |map| {
             map.set_text(&root, "Changed")?;
@@ -3522,21 +5719,747 @@ mod tests {
     }
 
     #[test]
+    fn autosave_skips_a_held_lock_without_changing_state() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-autosave-lock-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("map.mappa");
+        mappamente_core::io::json::save(&path, &MindMap::new("Map", "Original")).unwrap();
+        let bytes_before = std::fs::read(&path).unwrap();
+
+        let mut app =
+            MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| map.set_text(&root, "Changed").map(|_| ()));
+        app.last_edit_time_ms = now_ms().saturating_sub(AUTOSAVE_DELAY_MS + 1_000);
+        app.last_autosave_time_ms = now_ms().saturating_sub(AUTOSAVE_INTERVAL_MS + 1_000);
+        let autosave_at = app.last_autosave_time_ms;
+
+        let holder = mappamente_core::io::lock::FileLock::exclusive(&path).unwrap();
+        app.autosave();
+        assert!(app.editor.is_dirty());
+        assert!(app.error.is_none());
+        assert_eq!(app.last_autosave_time_ms, autosave_at);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+
+        drop(holder);
+        app.autosave();
+        assert!(!app.editor.is_dirty());
+        assert_ne!(std::fs::read(&path).unwrap(), bytes_before);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn revision_poll_with_a_held_lock_does_not_report_a_conflict() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-revision-lock-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("map.mappa");
+        let map = MindMap::new("Map", "Original");
+        mappamente_core::io::json::save(&path, &map).unwrap();
+
+        let mut app =
+            MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        let base = app.base_revision;
+        let seen = app.last_seen_revision;
+        app.last_revision_poll_ms = now_ms().saturating_sub(REVISION_POLL_INTERVAL_MS + 1_000);
+
+        let holder = mappamente_core::io::lock::FileLock::exclusive(&path).unwrap();
+        app.check_external_changes();
+        assert!(app.error.is_none());
+        assert_eq!(app.base_revision, base);
+        assert_eq!(app.last_seen_revision, seen);
+        assert_eq!(app.diverged_revision, None);
+        drop(holder);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn automatic_reload_with_a_held_lock_keeps_the_in_memory_document() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-reload-lock-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("map.mappa");
+        let original = MindMap::new("Map", "Original");
+        mappamente_core::io::json::save(&path, &original).unwrap();
+
+        let mut app =
+            MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        let base = app.base_revision;
+        // The external save uses an atomic rename; drop the watcher so only the
+        // periodic revision poll is under test, not rename notifications.
+        app.file_watcher.clear();
+
+        let mut changed = original.clone();
+        changed
+            .edit(|map| map.set_text(&map.root.id.clone(), "External").map(|_| ()))
+            .unwrap();
+        mappamente_core::io::json::save(&path, &changed).unwrap();
+        app.last_revision_poll_ms = now_ms().saturating_sub(REVISION_POLL_INTERVAL_MS + 1_000);
+
+        let holder = mappamente_core::io::lock::FileLock::exclusive(&path).unwrap();
+        app.check_external_changes();
+        assert_eq!(app.map().root.text, "Original");
+        assert_eq!(app.base_revision, base);
+        assert!(app.error.is_none());
+        drop(holder);
+
+        app.last_revision_poll_ms = now_ms().saturating_sub(REVISION_POLL_INTERVAL_MS + 1_000);
+        app.check_external_changes();
+        assert_eq!(app.map().root.text, "External");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    fn force_revision_poll(app: &mut MappamenteApp) {
+        app.last_revision_poll_ms = now_ms().saturating_sub(REVISION_POLL_INTERVAL_MS + 1_000);
+        app.file_watcher.clear();
+    }
+
+    #[test]
+    fn markdown_external_reload_updates_the_document_and_reports_success() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-markdown-reload-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("map.md");
+        std::fs::write(&path, "- Root\n  - Child\n").unwrap();
+
+        let mut app =
+            MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        std::fs::write(&path, "- Root\n  - Updated\n").unwrap();
+        force_revision_poll(&mut app);
+
+        app.check_external_changes();
+
+        assert!(
+            app.map().outline().contains("Updated"),
+            "map was not reloaded: {}",
+            app.map().outline()
+        );
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("updated externally and reloaded")),
+            "missing success message: {:?}",
+            app.error
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_reload_failure_preserves_the_error() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-markdown-reload-fail-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("map.md");
+        std::fs::write(&path, "- Root\n  - Child\n").unwrap();
+
+        let mut app =
+            MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        std::fs::write(&path, "# Only a title\n").unwrap();
+        force_revision_poll(&mut app);
+
+        app.check_external_changes();
+
+        let error = app.error.as_deref().unwrap_or_default();
+        assert!(
+            error.contains("Could not reload"),
+            "reload error was lost: {error}"
+        );
+        assert!(
+            !error.contains("updated externally and reloaded"),
+            "reload failure was reported as success: {error}"
+        );
+        assert_eq!(app.map().root.text, "Root");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn markdown_app(directory: &Path, body: &str) -> (PathBuf, MappamenteApp) {
+        let path = directory.join("map.md");
+        std::fs::write(&path, body).unwrap();
+        let app = MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        (path, app)
+    }
+
+    fn markdown_temp_dir(label: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-md-{label}-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    fn native_app(directory: &Path) -> (PathBuf, MappamenteApp) {
+        let path = directory.join("map.mappa");
+        io::json::save(&path, &MindMap::new("Native test", "Root")).unwrap();
+        let app = MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        (path, app)
+    }
+
+    fn begin_pending_edit(app: &mut MappamenteApp, text: &str) {
+        let root = app.map().root.id.clone();
+        app.start_editing(root, false);
+        app.editing.as_mut().unwrap().buffer = text.to_owned();
+        assert!(app.pending_edit_text().is_some());
+    }
+
+    fn write_external_native_change(app: &MappamenteApp, path: &Path) {
+        let mut changed = MindMap::new("Native external", "Root");
+        changed
+            .edit(|map| map.set_text(&map.root.id.clone(), "External").map(|_| ()))
+            .unwrap();
+        changed.modified_at = app.map().modified_at + 1;
+        io::json::save(path, &changed).unwrap();
+    }
+
+    #[test]
+    fn markdown_dirty_external_change_keeps_local_content_and_records_conflict() {
+        let directory = markdown_temp_dir("dirty-conflict");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let root = app.map().root.id.clone();
+        app.apply("local edit", |map| {
+            map.set_text(&root, "Local root").map(|_| ())
+        });
+
+        std::fs::write(&path, "- Root\n  - External\n").unwrap();
+        force_revision_poll(&mut app);
+        app.conflict_choice = Some(rfd::MessageDialogResult::No);
+        app.check_external_changes();
+
+        assert_eq!(app.map().root.text, "Local root");
+        assert!(!app.map().outline().contains("External"));
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("Your local changes are kept")),
+            "unexpected error: {:?}",
+            app.error
+        );
+        assert_eq!(app.diverged_revision, app.last_seen_revision);
+        assert!(app.diverged_revision.is_some());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_atomic_replacement_is_detected_as_a_change() {
+        let directory = markdown_temp_dir("atomic");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let replacement = directory.join("replacement.md");
+        std::fs::write(&replacement, "- Root\n  - Atomic\n").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+
+        force_revision_poll(&mut app);
+        app.check_external_changes();
+
+        assert!(
+            app.map().outline().contains("Atomic"),
+            "atomic replacement was not reloaded: {}",
+            app.map().outline()
+        );
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("updated externally and reloaded")),
+            "unexpected error: {:?}",
+            app.error
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_unchanged_file_does_not_reload_or_conflict() {
+        let directory = markdown_temp_dir("unchanged");
+        let (_path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let before = app.map().clone();
+
+        force_revision_poll(&mut app);
+        app.check_external_changes();
+
+        assert_eq!(app.map(), &before);
+        assert!(app.error.is_none(), "unexpected error: {:?}", app.error);
+        assert_eq!(app.base_revision, app.last_seen_revision);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_reload_uses_the_revision_of_the_loaded_bytes() {
+        let directory = markdown_temp_dir("reload-revision");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let first = app.base_revision.expect("initial Markdown revision");
+        assert_eq!(first, io::content_revision(&path).unwrap());
+        assert!(app.markdown_revision_cache.is_none());
+
+        std::fs::write(&path, "- Root\n  - Updated\n").unwrap();
+        force_revision_poll(&mut app);
+        app.check_external_changes();
+
+        assert!(app.map().outline().contains("Updated"));
+        assert_eq!(
+            app.base_revision,
+            Some(io::content_revision(&path).unwrap())
+        );
+        assert!(app.markdown_revision_cache.is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_same_size_same_mtime_change_is_detected_by_the_forced_hash() {
+        let directory = markdown_temp_dir("forced-hash");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+
+        // Populate the metadata cache without changing the file.
+        force_revision_poll(&mut app);
+        app.check_external_changes();
+        assert!(app.markdown_revision_cache.is_some());
+
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, "- Root\n  - Other\n").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        drop(file);
+
+        app.last_markdown_hash_ms =
+            now_ms().saturating_sub(MARKDOWN_FORCED_HASH_INTERVAL_MS + 1_000);
+        force_revision_poll(&mut app);
+        app.check_external_changes();
+
+        assert!(app.map().outline().contains("Other"));
+        assert_eq!(
+            app.base_revision,
+            Some(io::content_revision(&path).unwrap())
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_deleted_file_is_reported_without_overwriting() {
+        let directory = markdown_temp_dir("deleted");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let before = app.map().clone();
+        std::fs::remove_file(&path).unwrap();
+
+        force_revision_poll(&mut app);
+        app.check_external_changes();
+
+        assert_eq!(app.map(), &before);
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("deleted or renamed")),
+            "unexpected error: {:?}",
+            app.error
+        );
+        assert!(app.base_revision.is_none());
+        assert!(app.last_seen_revision.is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_unreadable_file_is_not_reported_as_deleted_or_reloaded() {
+        let directory = markdown_temp_dir("unreadable");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        force_revision_poll(&mut app);
+        app.check_external_changes();
+
+        let error = app.error.as_deref().unwrap_or_default();
+        assert!(
+            error.contains("Could not check"),
+            "missing read error: {error}"
+        );
+        assert!(
+            !error.contains("deleted or renamed"),
+            "unreadable file was reported as deleted: {error}"
+        );
+        assert!(
+            !error.contains("reloaded"),
+            "unreadable file was reported as reloaded: {error}"
+        );
+        assert_eq!(app.map().root.text, "Root");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_save_as_native_updates_revision_without_immediate_conflict() {
+        let directory = markdown_temp_dir("save-as");
+        let (markdown_path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let root = app.map().root.id.clone();
+        app.apply("local edit", |map| {
+            map.set_text(&root, "Local root").map(|_| ())
+        });
+        let native = directory.join("saved.mappa");
+        app.save_as_override = Some(native.clone());
+
+        assert!(app.save_as());
+        assert_eq!(app.path, Some(native));
+        assert!(!app.editor.is_dirty());
+        assert_eq!(app.base_revision, Some(app.map().modified_at));
+
+        force_revision_poll(&mut app);
+        app.check_external_changes();
+        assert!(app.error.is_none(), "unexpected error: {:?}", app.error);
+
+        // The Markdown file is no longer watched after switching to native.
+        std::fs::write(&markdown_path, "- Root\n  - External\n").unwrap();
+        force_revision_poll(&mut app);
+        app.check_external_changes();
+        assert!(app.error.is_none(), "unexpected error: {:?}", app.error);
+        assert!(!app.map().outline().contains("External"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_pending_inline_edit_is_preserved_on_external_change() {
+        let directory = markdown_temp_dir("pending-md");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        begin_pending_edit(&mut app, "Local pending");
+
+        std::fs::write(&path, "- Root\n  - External\n").unwrap();
+        force_revision_poll(&mut app);
+        app.conflict_choice = Some(rfd::MessageDialogResult::No);
+        app.check_external_changes();
+
+        assert_eq!(app.map().root.text, "Local pending");
+        assert!(!app.map().outline().contains("External"));
+        assert!(app.editor.is_dirty());
+        assert!(app.editing.is_none());
+        assert!(app.diverged_revision.is_some());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("Your local changes are kept")),
+            "unexpected error: {:?}",
+            app.error
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn native_pending_inline_edit_is_preserved_on_external_change() {
+        let directory = markdown_temp_dir("pending-mappa");
+        let (path, mut app) = native_app(&directory);
+        begin_pending_edit(&mut app, "Local pending");
+
+        write_external_native_change(&app, &path);
+        force_revision_poll(&mut app);
+        app.conflict_choice = Some(rfd::MessageDialogResult::No);
+        app.check_external_changes();
+
+        assert_eq!(app.map().root.text, "Local pending");
+        assert!(!app.map().outline().contains("External"));
+        assert!(app.editor.is_dirty());
+        assert!(app.editing.is_none());
+        assert!(app.diverged_revision.is_some());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("Your local changes are kept")),
+            "unexpected error: {:?}",
+            app.error
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn pending_edit_explicit_reload_replaces_document_without_stale_buffer() {
+        let directory = markdown_temp_dir("pending-reload");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        begin_pending_edit(&mut app, "Local pending");
+
+        std::fs::write(&path, "- Root\n  - External\n").unwrap();
+        force_revision_poll(&mut app);
+        app.conflict_choice = Some(rfd::MessageDialogResult::Yes);
+        app.check_external_changes();
+
+        assert!(app.map().outline().contains("External"));
+        assert!(!app.map().outline().contains("Local pending"));
+        assert!(app.editing.is_none());
+        assert!(!app.editor.is_dirty());
+        assert_eq!(app.base_revision, app.last_seen_revision);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn confirmed_inline_edit_still_produces_a_conflict_on_external_change() {
+        let directory = markdown_temp_dir("confirmed-edit");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        begin_pending_edit(&mut app, "Confirmed local");
+        app.commit_editing();
+        assert!(app.editor.is_dirty());
+        assert!(app.editing.is_none());
+
+        std::fs::write(&path, "- Root\n  - External\n").unwrap();
+        force_revision_poll(&mut app);
+        app.conflict_choice = Some(rfd::MessageDialogResult::No);
+        app.check_external_changes();
+
+        assert_eq!(app.map().root.text, "Confirmed local");
+        assert!(!app.map().outline().contains("External"));
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("Your local changes are kept")),
+            "unexpected error: {:?}",
+            app.error
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn native_clean_external_change_still_reloads() {
+        let directory = markdown_temp_dir("clean-native");
+        let (path, mut app) = native_app(&directory);
+        write_external_native_change(&app, &path);
+        force_revision_poll(&mut app);
+
+        app.check_external_changes();
+
+        assert_eq!(app.map().root.text, "External");
+        assert!(app.editing.is_none());
+        assert!(!app.editor.is_dirty());
+        assert_eq!(app.base_revision, app.last_seen_revision);
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("updated externally and reloaded")),
+            "unexpected error: {:?}",
+            app.error
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn pending_drag_blocks_automatic_reload() {
+        let directory = markdown_temp_dir("pending-drag");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        app.drag = Some(DragState {
+            id: app.map().root.id.clone(),
+            grab: mappamente_core::Point::ZERO,
+            start_screen: egui::pos2(10.0, 10.0),
+            moved: true,
+        });
+
+        std::fs::write(&path, "- Root\n  - External\n").unwrap();
+        force_revision_poll(&mut app);
+        app.conflict_choice = Some(rfd::MessageDialogResult::No);
+        app.check_external_changes();
+
+        assert_eq!(app.map().root.text, "Root");
+        assert!(!app.map().outline().contains("External"));
+        assert!(app.drag.is_some());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("Your local changes are kept")),
+            "unexpected error: {:?}",
+            app.error
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn pending_empty_and_whitespace_existing_edits_normalize_to_untitled() {
+        let directory = markdown_temp_dir("pending-normalize");
+        let (_path, mut app) = markdown_app(&directory, "- Root\n");
+        let root = app.map().root.id.clone();
+        app.start_editing(root.clone(), false);
+        app.editing.as_mut().unwrap().buffer.clear();
+        assert_eq!(
+            app.pending_edit_text(),
+            Some((root.clone(), "Untitled".to_owned()))
+        );
+
+        app.editing.as_mut().unwrap().buffer = "   ".to_owned();
+        assert_eq!(
+            app.pending_edit_text(),
+            Some((root.clone(), "Untitled".to_owned()))
+        );
+
+        app.editing.as_mut().unwrap().buffer = "Root".to_owned();
+        assert_eq!(app.pending_edit_text(), None);
+
+        app.add_node_at(root, usize::MAX);
+        assert_eq!(app.pending_edit_text(), None);
+        app.editing.as_mut().unwrap().buffer = "   ".to_owned();
+        assert_eq!(app.pending_edit_text(), None);
+        app.editing.as_mut().unwrap().buffer = "New".to_owned();
+        assert!(app.pending_edit_text().is_some());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_empty_pending_edit_is_preserved_on_external_change() {
+        let directory = markdown_temp_dir("pending-empty-md");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let root = app.map().root.id.clone();
+        app.start_editing(root, false);
+        app.editing.as_mut().unwrap().buffer.clear();
+
+        std::fs::write(&path, "- Root\n  - External\n").unwrap();
+        force_revision_poll(&mut app);
+        app.conflict_choice = Some(rfd::MessageDialogResult::No);
+        app.check_external_changes();
+
+        assert_eq!(app.map().root.text, "Untitled");
+        assert!(!app.map().outline().contains("External"));
+        assert!(app.editor.is_dirty());
+        assert!(app.editing.is_none());
+        assert!(app.diverged_revision.is_some());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("Your local changes are kept")),
+            "unexpected error: {:?}",
+            app.error
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn native_empty_pending_edit_is_preserved_on_external_change() {
+        let directory = markdown_temp_dir("pending-empty-mappa");
+        let (path, mut app) = native_app(&directory);
+        let root = app.map().root.id.clone();
+        app.start_editing(root, false);
+        app.editing.as_mut().unwrap().buffer.clear();
+
+        write_external_native_change(&app, &path);
+        force_revision_poll(&mut app);
+        app.conflict_choice = Some(rfd::MessageDialogResult::No);
+        app.check_external_changes();
+
+        assert_eq!(app.map().root.text, "Untitled");
+        assert!(!app.map().outline().contains("External"));
+        assert!(app.editor.is_dirty());
+        assert!(app.editing.is_none());
+        assert!(app.diverged_revision.is_some());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn empty_pending_edit_explicit_reload_clears_the_buffer() {
+        let directory = markdown_temp_dir("pending-empty-reload");
+        let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
+        let root = app.map().root.id.clone();
+        app.start_editing(root, false);
+        app.editing.as_mut().unwrap().buffer.clear();
+
+        std::fs::write(&path, "- Root\n  - External\n").unwrap();
+        force_revision_poll(&mut app);
+        app.conflict_choice = Some(rfd::MessageDialogResult::Yes);
+        app.check_external_changes();
+
+        assert!(app.map().outline().contains("External"));
+        assert!(!app.map().outline().contains("Untitled"));
+        assert!(app.editing.is_none());
+        assert!(!app.editor.is_dirty());
+        assert_eq!(app.base_revision, app.last_seen_revision);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recovery_snapshot_keeps_empty_and_whitespace_pending_edits() {
+        let directory = markdown_temp_dir("pending-empty-recovery");
+        let (path, mut app) = native_app(&directory);
+        let root = app.map().root.id.clone();
+        app.start_editing(root, false);
+        app.editing.as_mut().unwrap().buffer.clear();
+
+        app.last_recovery_time_ms = now_ms().saturating_sub(RECOVERY_INTERVAL_MS + 1_000);
+        app.write_recovery_snapshot();
+        let candidate = io::recovery::read_recovery(&path)
+            .unwrap()
+            .expect("empty pending edit should be recovered");
+        assert_eq!(candidate.map.root.text, "Untitled");
+
+        app.editing.as_mut().unwrap().buffer = "   ".to_owned();
+        app.last_recovery_time_ms = now_ms().saturating_sub(RECOVERY_INTERVAL_MS + 1_000);
+        app.write_recovery_snapshot();
+        let candidate = io::recovery::read_recovery(&path)
+            .unwrap()
+            .expect("whitespace pending edit should be recovered");
+        assert_eq!(candidate.map.root.text, "Untitled");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn empty_pending_edit_commit_is_undoable() {
+        let directory = markdown_temp_dir("pending-empty-undo");
+        let (_path, mut app) = native_app(&directory);
+        let root = app.map().root.id.clone();
+        app.start_editing(root, false);
+        app.editing.as_mut().unwrap().buffer.clear();
+        app.commit_editing();
+
+        assert_eq!(app.map().root.text, "Untitled");
+        assert!(app.editor.is_dirty());
+        assert!(app.editor.undo());
+        assert_eq!(app.map().root.text, "Root");
+        assert!(app.editor.redo());
+        assert_eq!(app.map().root.text, "Untitled");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn atomic_external_save_reloads_without_a_false_deletion() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-atomic-external-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("map.mappa");
+        let original = MindMap::new("Map", "Original");
+        io::json::save(&path, &original).unwrap();
+
+        let mut app =
+            MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
+        let mut changed = original.clone();
+        changed
+            .edit(|map| map.set_text(&map.root.id.clone(), "External").map(|_| ()))
+            .unwrap();
+        io::json::save(&path, &changed).unwrap();
+
+        // Give the native watcher time to report the rename, then force a
+        // revision poll so the assertion is not timing-dependent on FSEvents.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        app.last_revision_poll_ms = now_ms().saturating_sub(REVISION_POLL_INTERVAL_MS + 1_000);
+        app.check_external_changes();
+
+        assert_eq!(app.map().root.text, "External");
+        assert!(
+            !app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("deleted or renamed")),
+            "atomic save was reported as deletion: {:?}",
+            app.error
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
     fn autosave_writes_content_while_launcher_is_visible() {
         // Autosave runs before the screen branch in App::ui, so switching to the
         // launcher must not suspend it. Verify the bytes on disk change.
-        struct EnvGuard(Option<std::ffi::OsString>);
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                if let Some(value) = self.0.take() {
-                    unsafe { std::env::set_var("APPDATA", value) };
-                }
-            }
-        }
-        let _env = EnvGuard(std::env::var_os("APPDATA"));
-        // No config dir means RecentDocs::save is a no-op: the test touches no
-        // user configuration.
-        unsafe { std::env::remove_var("APPDATA") };
 
         let directory = std::env::temp_dir().join(format!(
             "mappamente-autosave-{}-{}",
@@ -3547,7 +6470,8 @@ mod tests {
         let path = directory.join("map.mappa");
         mappamente_core::io::json::save(&path, &MindMap::new("Autosave", "Original")).unwrap();
 
-        let mut app = MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()));
+        let mut app =
+            MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), test_config());
         let root = app.map().root.id.clone();
         app.apply("autosave test", |map| {
             map.set_text(&root, "Autosaved")?;

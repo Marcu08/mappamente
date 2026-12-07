@@ -11,8 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::ConfigDir;
 use crate::file_watch::same_path;
-use crate::ui_prefs::config_dir;
 
 /// Maximum number of documents kept in the launcher list.
 pub const MAX_RECENT_DOCS: usize = 12;
@@ -45,10 +45,10 @@ pub struct RecentDocs {
 }
 
 impl RecentDocs {
-    /// Loads the list, falling back to an empty one on any error.
+    /// Loads the list from `config`, falling back to an empty one on any error.
     #[must_use]
-    pub fn load() -> Self {
-        let Some(path) = config_path() else {
+    pub fn load_in(config: Option<&ConfigDir>) -> Self {
+        let Some(path) = config.map(|dir| dir.file("recent.json")) else {
             return Self::default();
         };
         let Ok(text) = fs::read_to_string(path) else {
@@ -59,10 +59,10 @@ impl RecentDocs {
         docs
     }
 
-    /// Saves the list. Filesystem errors are intentionally ignored: the
-    /// launcher must never block because of a config directory problem.
-    pub fn save(&self) {
-        let Some(path) = config_path() else {
+    /// Saves the list to `config`. Filesystem errors are intentionally ignored:
+    /// the launcher must never block because of a config directory problem.
+    pub fn save_in(&self, config: Option<&ConfigDir>) {
+        let Some(path) = config.map(|dir| dir.file("recent.json")) else {
             return;
         };
         if let Some(parent) = path.parent()
@@ -167,10 +167,6 @@ impl RecentDocs {
     fn get_mut_for_test(&mut self, index: usize) -> &mut RecentDoc {
         &mut self.entries[index]
     }
-}
-
-fn config_path() -> Option<PathBuf> {
-    config_dir().map(|dir| dir.join("recent.json"))
 }
 
 /// Converts a path to an absolute one, so entries stay valid regardless of the
@@ -348,6 +344,35 @@ mod tests {
         assert!(RecentDocs::from_json("not json").is_none());
         assert!(RecentDocs::from_json("[]").unwrap().is_empty());
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn recent_docs_round_trip_in_an_explicit_directory() {
+        let directory = temporary_directory("config-roundtrip");
+        let map = touch(&directory, "map.mappa");
+        let config = ConfigDir::new(&directory);
+        let mut docs = RecentDocs::default();
+        assert!(docs.remember(&map, "Map"));
+
+        docs.save_in(Some(&config));
+        let loaded = RecentDocs::load_in(Some(&config));
+
+        assert_eq!(loaded, docs);
+        assert!(directory.join("recent.json").is_file());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn missing_config_directory_yields_an_empty_list() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-recent-missing-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        let config = ConfigDir::new(&directory);
+        assert!(RecentDocs::load_in(Some(&config)).is_empty());
+        assert!(!directory.exists());
+        assert!(RecentDocs::load_in(None).is_empty());
     }
 
     #[test]

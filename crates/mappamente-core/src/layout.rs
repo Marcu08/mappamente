@@ -171,28 +171,67 @@ struct MirrorNode {
     height: f32,
     /// Width of the whole subtree box, filled by [`compute_widths`].
     width: f32,
+    /// Index in post-order, used by the iterative size passes instead of a
+    /// per-layout hash map keyed by node id.
+    post_index: usize,
 }
 
 impl MirrorNode {
     fn build(node: &Node, metrics: &Metrics) -> Self {
-        let lines = wrap_text(&node.text, metrics);
-        let size = node_size(&lines, metrics);
-        let children = if node.collapsed {
-            Vec::new()
-        } else {
-            node.children
-                .iter()
-                .map(|child| Self::build(child, metrics))
-                .collect()
-        };
-        Self {
-            id: node.id.clone(),
-            lines,
-            size,
-            children,
-            collapsed: node.collapsed,
-            height: size.h,
-            width: size.w,
+        // Post-order with an explicit stack: the mirror tree is assembled from
+        // completed children, preserving their original order.
+        enum Task<'a> {
+            Enter(&'a Node),
+            Exit(&'a Node, usize),
+        }
+        let mut stack = vec![Task::Enter(node)];
+        let mut done: Vec<Self> = Vec::new();
+        let mut next_post_index = 0usize;
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Enter(current) => {
+                    let children = if current.collapsed {
+                        0
+                    } else {
+                        current.children.len()
+                    };
+                    stack.push(Task::Exit(current, children));
+                    if !current.collapsed {
+                        for child in current.children.iter().rev() {
+                            stack.push(Task::Enter(child));
+                        }
+                    }
+                }
+                Task::Exit(current, child_count) => {
+                    let children = done.split_off(done.len() - child_count);
+                    let lines = wrap_text(&current.text, metrics);
+                    let size = node_size(&lines, metrics);
+                    let post_index = next_post_index;
+                    next_post_index += 1;
+                    done.push(Self {
+                        id: current.id.clone(),
+                        lines,
+                        size,
+                        children,
+                        collapsed: current.collapsed,
+                        height: size.h,
+                        width: size.w,
+                        post_index,
+                    });
+                }
+            }
+        }
+        done.pop().expect("the root is always visited")
+    }
+}
+
+impl Drop for MirrorNode {
+    fn drop(&mut self) {
+        // The mirror tree is discarded after every layout pass; its derived
+        // destructor would recurse once per level on deep maps.
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.extend(std::mem::take(&mut node.children));
         }
     }
 }
@@ -285,17 +324,36 @@ fn node_size(lines: &[String], metrics: &Metrics) -> Size {
     Size::new(width, height)
 }
 
-fn compute_heights(node: &mut MirrorNode, gap: f32) {
-    let count = node.children.len();
-    let mut total = 0.0_f32;
-    for (index, child) in node.children.iter_mut().enumerate() {
-        compute_heights(child, gap);
-        total += child.height;
-        if index + 1 < count {
-            total += gap;
-        }
+/// Pre-order list of mirror nodes, used by the iterative bottom-up passes.
+fn mirror_preorder(root: &MirrorNode) -> Vec<&MirrorNode> {
+    let mut out = Vec::with_capacity(count_visible(root));
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        out.push(node);
+        stack.extend(node.children.iter().rev());
     }
-    node.height = node.size.h.max(total);
+    out
+}
+
+fn compute_heights(node: &mut MirrorNode, gap: f32) {
+    let order = mirror_preorder(node);
+    let mut values = vec![0.0_f32; order.len()];
+    for current in order.iter().rev() {
+        let count = current.children.len();
+        let mut total = 0.0_f32;
+        for (index, child) in current.children.iter().enumerate() {
+            total += values[child.post_index];
+            if index + 1 < count {
+                total += gap;
+            }
+        }
+        values[current.post_index] = current.size.h.max(total);
+    }
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        current.height = values[current.post_index];
+        stack.extend(current.children.iter_mut());
+    }
 }
 
 fn child_total(node: &MirrorNode, gap: f32) -> f32 {
@@ -307,16 +365,24 @@ fn child_total(node: &MirrorNode, gap: f32) -> f32 {
 }
 
 fn compute_widths(node: &mut MirrorNode, gap: f32) {
-    let count = node.children.len();
-    let mut total = 0.0_f32;
-    for (index, child) in node.children.iter_mut().enumerate() {
-        compute_widths(child, gap);
-        total += child.width;
-        if index + 1 < count {
-            total += gap;
+    let order = mirror_preorder(node);
+    let mut values = vec![0.0_f32; order.len()];
+    for current in order.iter().rev() {
+        let count = current.children.len();
+        let mut total = 0.0_f32;
+        for (index, child) in current.children.iter().enumerate() {
+            total += values[child.post_index];
+            if index + 1 < count {
+                total += gap;
+            }
         }
+        values[current.post_index] = current.size.w.max(total);
     }
-    node.width = node.size.w.max(total);
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        current.width = values[current.post_index];
+        stack.extend(current.children.iter_mut());
+    }
 }
 
 fn child_total_width(node: &MirrorNode, gap: f32) -> f32 {
@@ -328,7 +394,13 @@ fn child_total_width(node: &MirrorNode, gap: f32) -> f32 {
 }
 
 fn count_visible(node: &MirrorNode) -> usize {
-    1 + node.children.iter().map(count_visible).sum::<usize>()
+    let mut count = 0;
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        count += 1;
+        stack.extend(current.children.iter());
+    }
+    count
 }
 
 fn layout_node(
@@ -381,21 +453,24 @@ fn logical_nodes(root: &MirrorNode, options: &LayoutOptions) -> Vec<LayoutNode> 
             column_base: 1,
             side: Side::Right,
         };
+        let mut seeds = Vec::with_capacity(root.children.len());
         for child in &root.children {
-            place_branch(child, 0, top, &placement, Some(&root.id), &mut out);
+            seeds.push((child, 0, top, Some(&root.id)));
             top += child.height + options.vertical_gap;
         }
+        place_branch(seeds, &placement, &mut out);
     }
     out
 }
 
 fn collect_widths(node: &MirrorNode, depth: usize, widths: &mut Vec<f32>) {
-    if widths.len() <= depth {
-        widths.push(0.0);
-    }
-    widths[depth] = widths[depth].max(node.size.w);
-    for child in &node.children {
-        collect_widths(child, depth + 1, widths);
+    let mut stack = vec![(node, depth)];
+    while let Some((current, level)) = stack.pop() {
+        if widths.len() <= level {
+            widths.resize(level + 1, 0.0);
+        }
+        widths[level] = widths[level].max(current.size.w);
+        stack.extend(current.children.iter().map(|child| (child, level + 1)));
     }
 }
 
@@ -409,37 +484,40 @@ struct Placement<'a> {
     side: Side,
 }
 
+/// Places one or more branches with an explicit stack. `seeds` are in the
+/// original sibling order; children are queued in reverse so the output order
+/// matches the previous recursive pre-order traversal.
 fn place_branch(
-    node: &MirrorNode,
-    level: usize,
-    top: f32,
+    seeds: Vec<(&MirrorNode, usize, f32, Option<&NodeId>)>,
     placement: &Placement<'_>,
-    parent: Option<&NodeId>,
     out: &mut Vec<LayoutNode>,
 ) {
-    let y = top + (node.height - node.size.h) / 2.0;
-    let column = placement.column_base + level;
-    let x = match placement.side {
-        Side::Right => placement.branch_offset + placement.offsets[column],
-        Side::Left => -placement.branch_offset - placement.offsets[column] - node.size.w,
-        Side::Center => placement.offsets[column],
-    };
-    // Column 0 of a side contains the direct children of the root, which are
-    // at depth 1 (the root itself is depth 0).
-    out.push(layout_node(
-        node,
-        level + 1,
-        Rect::new(x, y, node.size.w, node.size.h),
-        parent,
-        placement.side,
-    ));
+    let mut stack: Vec<_> = seeds.into_iter().rev().collect();
+    while let Some((node, level, top, parent)) = stack.pop() {
+        let y = top + (node.height - node.size.h) / 2.0;
+        let column = placement.column_base + level;
+        let x = match placement.side {
+            Side::Right => placement.branch_offset + placement.offsets[column],
+            Side::Left => -placement.branch_offset - placement.offsets[column] - node.size.w,
+            Side::Center => placement.offsets[column],
+        };
+        out.push(layout_node(
+            node,
+            level + 1,
+            Rect::new(x, y, node.size.w, node.size.h),
+            parent,
+            placement.side,
+        ));
 
-    if !node.children.is_empty() {
-        let total = child_total(node, placement.sibling_gap);
-        let mut cursor = y + node.size.h / 2.0 - total / 2.0;
-        for child in &node.children {
-            place_branch(child, level + 1, cursor, placement, Some(&node.id), out);
-            cursor += child.height + placement.sibling_gap;
+        if !node.children.is_empty() {
+            let total = child_total(node, placement.sibling_gap);
+            let mut cursor = y + node.size.h / 2.0 - total / 2.0;
+            let mut children = Vec::with_capacity(node.children.len());
+            for child in &node.children {
+                children.push((child, level + 1, cursor, Some(&node.id)));
+                cursor += child.height + placement.sibling_gap;
+            }
+            stack.extend(children.into_iter().rev());
         }
     }
 }
@@ -467,10 +545,12 @@ fn down_nodes(root: &MirrorNode, options: &LayoutOptions) -> Vec<LayoutNode> {
         let total = child_total_width(root, sibling_gap);
         let mut left = -total / 2.0;
         let top = root.size.h + placement.level_gap;
+        let mut seeds = Vec::with_capacity(root.children.len());
         for child in &root.children {
-            place_down(child, 1, left, top, &placement, Some(&root.id), &mut out);
+            seeds.push((child, 1, left, top, Some(&root.id)));
             left += child.width + sibling_gap;
         }
+        place_down(seeds, &placement, &mut out);
     }
     out
 }
@@ -481,40 +561,33 @@ struct DownPlacement {
 }
 
 fn place_down(
-    node: &MirrorNode,
-    depth: usize,
-    left: f32,
-    top: f32,
+    seeds: Vec<(&MirrorNode, usize, f32, f32, Option<&NodeId>)>,
     placement: &DownPlacement,
-    parent: Option<&NodeId>,
     out: &mut Vec<LayoutNode>,
 ) {
-    let x = left + (node.width - node.size.w) / 2.0;
-    out.push(layout_node(
-        node,
-        depth,
-        Rect::new(x, top, node.size.w, node.size.h),
-        parent,
-        Side::Center,
-    ));
+    let mut stack: Vec<_> = seeds.into_iter().rev().collect();
+    while let Some((node, depth, left, top, parent)) = stack.pop() {
+        let x = left + (node.width - node.size.w) / 2.0;
+        out.push(layout_node(
+            node,
+            depth,
+            Rect::new(x, top, node.size.w, node.size.h),
+            parent,
+            Side::Center,
+        ));
 
-    if node.children.is_empty() {
-        return;
-    }
-    let total = child_total_width(node, placement.sibling_gap);
-    let mut cursor = left + (node.width - total) / 2.0;
-    let child_top = top + node.size.h + placement.level_gap;
-    for child in &node.children {
-        place_down(
-            child,
-            depth + 1,
-            cursor,
-            child_top,
-            placement,
-            Some(&node.id),
-            out,
-        );
-        cursor += child.width + placement.sibling_gap;
+        if node.children.is_empty() {
+            continue;
+        }
+        let total = child_total_width(node, placement.sibling_gap);
+        let mut cursor = left + (node.width - total) / 2.0;
+        let child_top = top + node.size.h + placement.level_gap;
+        let mut children = Vec::with_capacity(node.children.len());
+        for child in &node.children {
+            children.push((child, depth + 1, cursor, child_top, Some(&node.id)));
+            cursor += child.width + placement.sibling_gap;
+        }
+        stack.extend(children.into_iter().rev());
     }
 }
 
@@ -579,10 +652,12 @@ fn place_side(
         column_base: 0,
         side,
     };
+    let mut seeds = Vec::with_capacity(nodes.len());
     for node in nodes {
-        place_branch(node, 0, top, &placement, Some(root_id), out);
+        seeds.push((*node, 0, top, Some(root_id)));
         top += node.height + options.vertical_gap;
     }
+    place_branch(seeds, &placement, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -613,51 +688,122 @@ fn radial_entry(node: &MirrorNode, depth: u32, angle: f32, parent: Option<&NodeI
     }
 }
 
-fn leaf_weight(node: &MirrorNode) -> usize {
-    if node.children.is_empty() {
-        1
-    } else {
-        node.children.iter().map(leaf_weight).sum()
-    }
-}
-
 fn radial_entries(root: &MirrorNode) -> Vec<RadialEntry> {
     let mut out = Vec::with_capacity(count_visible(root));
+    let weights = leaf_weights(root);
     out.push(radial_entry(root, 0, 0.0, None));
 
     if !root.children.is_empty() {
-        let total = root.children.iter().map(leaf_weight).sum::<usize>();
+        let total = weights[&root.id];
+        let mut seeds = Vec::with_capacity(root.children.len());
         let mut cursor = -FRAC_PI_2;
         for child in &root.children {
-            let span = TAU * leaf_weight(child) as f32 / total as f32;
+            let span = TAU * weights[&child.id] as f32 / total as f32;
             let angle = cursor + span / 2.0;
-            push_radial(child, 1, angle, span, &root.id, &mut out);
+            seeds.push((
+                child,
+                RadialPlacement {
+                    depth: 1,
+                    angle,
+                    span,
+                },
+                &root.id,
+            ));
             cursor += span;
         }
+        push_radial(seeds, &weights, &mut out);
     }
     out
 }
 
-fn push_radial(
-    node: &MirrorNode,
+/// Visible leaf counts in the same pre-order as [`radial_entries`]. Radial
+/// layout needs the weight of every subtree to distribute angles; recomputing
+/// it recursively per node made deep maps quadratic. A vector avoids hashing
+/// ids on every lookup.
+fn leaf_weights(root: &MirrorNode) -> HashMap<String, usize> {
+    enum Task<'a> {
+        Enter(&'a MirrorNode, Option<usize>),
+        Exit(usize),
+    }
+    let capacity = count_visible(root);
+    let mut out = Vec::with_capacity(capacity);
+    // Direct-child positions for each pre-order slot; a post-order sum over
+    // these reproduces the recursive weight calculation exactly.
+    let mut children: Vec<Vec<usize>> = Vec::with_capacity(capacity);
+    let mut stack = vec![Task::Enter(root, None)];
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Enter(node, parent) => {
+                let position = out.len();
+                out.push(0);
+                children.push(Vec::new());
+                if let Some(parent) = parent {
+                    children[parent].push(position);
+                }
+                stack.push(Task::Exit(position));
+                for child in node.children.iter().rev() {
+                    stack.push(Task::Enter(child, Some(position)));
+                }
+            }
+            Task::Exit(position) => {
+                let indices = &children[position];
+                let weight = if indices.is_empty() {
+                    1
+                } else {
+                    indices.iter().map(|index| out[*index]).sum()
+                };
+                out[position] = weight;
+            }
+        }
+    }
+    mirror_preorder(root)
+        .into_iter()
+        .zip(out)
+        .map(|(node, weight)| (node.id.clone(), weight))
+        .collect()
+}
+
+struct RadialPlacement {
     depth: u32,
     angle: f32,
     span: f32,
-    parent: &NodeId,
+}
+
+fn push_radial(
+    seeds: Vec<(&MirrorNode, RadialPlacement, &NodeId)>,
+    weights: &HashMap<String, usize>,
     out: &mut Vec<RadialEntry>,
 ) {
-    out.push(radial_entry(node, depth, angle, Some(parent)));
-    if node.children.is_empty() {
-        return;
-    }
+    let mut stack: Vec<_> = seeds.into_iter().rev().collect();
+    while let Some((node, placement, parent)) = stack.pop() {
+        out.push(radial_entry(
+            node,
+            placement.depth,
+            placement.angle,
+            Some(parent),
+        ));
+        if node.children.is_empty() {
+            continue;
+        }
 
-    let total = node.children.iter().map(leaf_weight).sum::<usize>();
-    let mut cursor = angle - span / 2.0;
-    for child in &node.children {
-        let child_span = span * leaf_weight(child) as f32 / total as f32;
-        let child_angle = cursor + child_span / 2.0;
-        push_radial(child, depth + 1, child_angle, child_span, &node.id, out);
-        cursor += child_span;
+        let total = weights[&node.id];
+        let mut cursor = placement.angle - placement.span / 2.0;
+        let mut children = Vec::with_capacity(node.children.len());
+        for child in &node.children {
+            let child_span = placement.span * weights[&child.id] as f32 / total as f32;
+            let child_angle = cursor + child_span / 2.0;
+            children.push((
+                child,
+                RadialPlacement {
+                    depth: placement.depth + 1,
+                    angle: child_angle,
+                    span: child_span,
+                },
+                &node.id,
+            ));
+            cursor += child_span;
+        }
+        stack.extend(children.into_iter().rev());
     }
 }
 
@@ -670,9 +816,11 @@ fn radial_nodes(root: &MirrorNode, options: &LayoutOptions) -> Vec<LayoutNode> {
         .unwrap_or(0);
 
     let mut max_half_diagonal = vec![0.0_f32; max_depth + 1];
+    let mut levels: Vec<Vec<&RadialEntry>> = vec![Vec::new(); max_depth + 1];
     for entry in &entries {
         let depth = entry.depth as usize;
         max_half_diagonal[depth] = max_half_diagonal[depth].max(entry.half_diagonal);
+        levels[depth].push(entry);
     }
 
     // Nodes of the same depth sit on a circle. Its radius is large enough that
@@ -684,10 +832,7 @@ fn radial_nodes(root: &MirrorNode, options: &LayoutOptions) -> Vec<LayoutNode> {
             + max_half_diagonal[depth]
             + options.radial_gap;
 
-        let mut level: Vec<&RadialEntry> = entries
-            .iter()
-            .filter(|entry| entry.depth as usize == depth)
-            .collect();
+        let level = &mut levels[depth];
         level.sort_by(|a, b| a.angle.total_cmp(&b.angle));
 
         let count = level.len();
@@ -769,20 +914,21 @@ fn collect_manual_deltas(
     auto: &HashMap<String, Point>,
     deltas: &mut HashMap<String, Point>,
 ) {
-    let delta = match node.pos {
-        Some([x, y]) => match auto.get(&node.id) {
-            // Absolute override: ignore the inherited shift and land exactly
-            // where the file says.
-            Some(origin) => Point::new(x - origin.x, y - origin.y),
+    let mut stack = vec![(node, inherited)];
+    while let Some((node, inherited)) = stack.pop() {
+        let delta = match node.pos {
+            Some([x, y]) => match auto.get(&node.id) {
+                // Absolute override: ignore the inherited shift and land exactly
+                // where the file says.
+                Some(origin) => Point::new(x - origin.x, y - origin.y),
+                None => inherited,
+            },
             None => inherited,
-        },
-        None => inherited,
-    };
-    deltas.insert(node.id.clone(), delta);
+        };
+        deltas.insert(node.id.clone(), delta);
 
-    if !node.collapsed {
-        for child in &node.children {
-            collect_manual_deltas(child, delta, auto, deltas);
+        if !node.collapsed {
+            stack.extend(node.children.iter().map(|child| (child, delta)));
         }
     }
 }
@@ -917,6 +1063,26 @@ mod tests {
             let current = radius_by_depth[&depth];
             assert!(current > previous + 1.0, "rings must grow with depth");
         }
+    }
+
+    #[test]
+    fn radial_layout_of_a_deep_map_is_deterministic() {
+        use crate::bench_data::{DatasetSpec, Shape, generate};
+        let map = generate(DatasetSpec::new(1_000, Shape::Deep));
+        let first = Layout::compute_with(
+            &map,
+            LayoutKind::Radial,
+            Metrics::default(),
+            LayoutOptions::default(),
+        );
+        let second = Layout::compute_with(
+            &map,
+            LayoutKind::Radial,
+            Metrics::default(),
+            LayoutOptions::default(),
+        );
+        assert_eq!(first.len(), 1_000);
+        assert_eq!(first, second);
     }
 
     #[test]

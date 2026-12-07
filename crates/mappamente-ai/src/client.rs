@@ -1,5 +1,6 @@
 //! Blocking HTTP clients for OpenAI-compatible and Anthropic providers.
 
+use std::io::Read;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -16,6 +17,12 @@ pub const REQUEST_TIMEOUT_SECS: u64 = 120;
 
 /// Maximum output tokens requested from Anthropic.
 pub const MAX_OUTPUT_TOKENS: u32 = 8_192;
+
+/// Hard limit for one provider response body, independent of any
+/// `Content-Length` header. A legitimate AI plan is far below this; the limit
+/// turns a broken or hostile provider into a bounded, explicit error instead of
+/// an unbounded allocation.
+pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Chat role sent to providers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,7 +136,7 @@ impl ProviderClient {
             Protocol::OpenCodeServer => self.send_opencode(endpoint, request)?,
         };
         let status = response.status();
-        let body = response.text().map_err(network_error)?;
+        let body = read_response_body(response)?;
         if !status.is_success() {
             let mut message = provider_message(&body);
             if status.as_u16() == 402 && request.settings.id == "opencode" {
@@ -177,7 +184,7 @@ impl ProviderClient {
         }
         let response = builder.send().map_err(network_error)?;
         let status = response.status();
-        let body = response.text().map_err(network_error)?;
+        let body = read_response_body(response)?;
         if !status.is_success() {
             return Err(AiError::Http {
                 provider: settings.name.clone(),
@@ -681,6 +688,37 @@ fn truncate(text: &str) -> String {
     } else {
         text.to_owned()
     }
+}
+
+/// Reads at most [`MAX_RESPONSE_BYTES`] from a response.
+///
+/// `Content-Length` is only an early rejection hint: a missing, chunked or
+/// false header is still bounded by the `Take` reader, which stops after one
+/// byte past the limit instead of buffering an arbitrary body.
+fn read_response_body(response: Response) -> Result<String> {
+    if let Some(length) = response.content_length()
+        && length > MAX_RESPONSE_BYTES as u64
+    {
+        return Err(AiError::ResponseTooLarge {
+            limit: MAX_RESPONSE_BYTES,
+        });
+    }
+    let capacity = response
+        .content_length()
+        .unwrap_or(0)
+        .min(MAX_RESPONSE_BYTES as u64) as usize;
+    let mut body = Vec::with_capacity(capacity);
+    let mut limited = response.take((MAX_RESPONSE_BYTES + 1) as u64);
+    limited
+        .read_to_end(&mut body)
+        .map_err(|error| AiError::Network(error.to_string()))?;
+    if body.len() > MAX_RESPONSE_BYTES {
+        return Err(AiError::ResponseTooLarge {
+            limit: MAX_RESPONSE_BYTES,
+        });
+    }
+    String::from_utf8(body)
+        .map_err(|_| AiError::InvalidResponse("the AI response is not valid UTF-8".to_owned()))
 }
 
 fn network_error(error: reqwest::Error) -> AiError {

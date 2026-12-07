@@ -2,6 +2,7 @@
 
 pub mod ai_panel;
 pub mod cli;
+pub mod config;
 pub mod export;
 pub mod file_assoc;
 pub mod file_watch;

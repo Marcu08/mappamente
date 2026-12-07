@@ -2,6 +2,7 @@
 name = "mappamente-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "Core model, layout and persistence for the Mappamente mind map editor"
@@ -13,8 +14,14 @@ fastrand.workspace = true
 fs2 = "0.4"
 serde.workspace = true
 serde_json.workspace = true
+serde_stacker.workspace = true
 thiserror.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 roxmltree.workspace = true
+
+[[bench]]
+name = "core_perf"
+harness = false

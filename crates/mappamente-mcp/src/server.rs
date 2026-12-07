@@ -442,10 +442,5 @@ fn mutation_json(mutation: &Mutation) -> Value {
 }
 
 fn layout_name(layout: LayoutKind) -> &'static str {
-    match layout {
-        LayoutKind::Tree => "tree",
-        LayoutKind::Radial => "radial",
-        LayoutKind::Logical => "logical",
-        LayoutKind::Down => "down",
-    }
+    layout.as_str()
 }

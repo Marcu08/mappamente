@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bench_data;
 pub mod error;
 pub mod export;
 pub mod geom;
@@ -26,7 +27,7 @@ pub use geom::{Point, Rect, Size};
 pub use history::Editor;
 pub use layout::{Layout, LayoutNode, LayoutOptions, Metrics, Side};
 pub use model::{
-    FILE_EXTENSION, FILE_VERSION, LayoutKind, Link, MAX_SOURCE_LOCATION_CHARS,
-    MAX_SOURCE_TITLE_CHARS, MAX_SOURCES, MindMap, Node, NodeId, Source,
+    FILE_EXTENSION, FILE_VERSION, LayoutKind, Link, MAX_MARKDOWN_CHARS, MAX_SOURCE_LOCATION_CHARS,
+    MAX_SOURCE_TITLE_CHARS, MAX_SOURCES, MAX_TEXT_CHARS, MindMap, Node, NodeId, Source,
 };
 pub use theme::Palette;

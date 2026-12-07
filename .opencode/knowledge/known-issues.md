@@ -1,12 +1,13 @@
 # Known issues and limitations
 
-## Current version (0.2.0)
+## Current version (0.4.0)
 
 - Node notes, colors and the collapse flag are supported by the format and
   core, but the canvas has no UI to edit them. Existing values are preserved.
 - No in-canvas collapse/expand toggle; collapsed branches imported from files
   render as collapsed.
-- OPML, FreeMind and PNG/PDF export are not implemented.
+- OPML and FreeMind are not implemented. The GUI exports SVG, PDF and JPEG;
+  PNG is not a separate export format.
 - Cross-links (`links`) are reserved and validated but never rendered.
 - Single-window only; opening a second file starts a second process.
 - External changes trigger a Reload / Keep Local / Save As dialog when local
@@ -27,7 +28,8 @@
   size) per call.
 - Link tools are intentionally absent. Existing `links` are preserved on save
   but are not exposed to clients.
-- Export supports SVG, Markdown and native JSON only; there is no PNG/PDF.
+- MCP export supports SVG, Markdown and native JSON only; PDF/JPEG export is
+  GUI-only.
 - The trust model is local: anyone who can launch the server can edit every map
   in `--dir`. Do not point it at a sensitive directory.
 - Advisory file locks protect against concurrent writers that use the same
@@ -85,13 +87,16 @@
   `scripts/install-shortcut.ps1`. `-Destination <folder> -Portable` copies
   `Mappamente.exe` and its icon shortcut into that folder, so the launcher
   survives a `cargo clean`.
-- The default release executable still has no icon embedded in its PE
-  resources; the window and taskbar use the runtime icon. The portable copy is
-  post-processed by `scripts/embed-icon.ps1` and does get `assets\mappamente.ico`
-  embedded, and the `.lnk` also points at that icon.
-- Installers, file associations, signing and notarization are future work.
-- Pre-built v0.1.0 artifacts are Windows x64 only; other platforms build from
-  source.
+- A plain local `cargo build` desktop executable has no PE icon; the window and
+  taskbar use the runtime icon. The Windows package embeds
+  `assets\mappamente.ico` with `scripts/embed-icon.ps1` before archiving, and
+  the portable copy does the same.
+- Per-user `.mappa` associations are registered on GUI startup. Installers,
+  signing and notarization remain future work.
+- CI produces Windows x64, Linux x64 and macOS arm64 archives. Windows was
+  verified locally; Linux tests, build and packaging were verified on Ubuntu
+  26.04.1 in WSL2 (GUI only with software rendering); macOS was not verified.
+  The workflow has not run on this candidate because nothing was pushed.
 
 ## Layout and rendering
 
@@ -130,16 +135,15 @@
   Layout, Theme, Grid) move to the overflow menu; keyboard shortcuts still work.
 - The status pill is painted over the canvas. With an extreme manual pan it can
   cover a node; the fit command includes enough margin for normal use.
-- SVG export now matches the branch palette and pill radius, but it still omits
-  the interactive dot grid and uses a static drop shadow.
+- SVG export matches the branch palette and pill radius, omits the interactive
+  dot grid, and intentionally draws no node shadows (matching the canvas).
 - Screenshot automation must set DPI awareness before querying window/client
   rectangles; otherwise the bottom of a 125%-scaled window is silently cropped.
 
 ## Testing
 
-- 176 tests: 106 core unit, 2 core integration, 15 library unit (CLI/GUI/style/
-  preferences/AI panel/file watcher), 7 CLI integration, 14 MCP unit, 2 MCP stdio
-  integration, 24 AI unit, 6 AI HTTP tests. Doc tests: 0.
+- The 0.4.0 gate runs 432 passing tests and 9 ignored tests across core,
+  GUI/CLI, MCP and AI. Doc tests: 0.
 - AI HTTP tests run a local `TcpListener` mock and verify OpenAI-compatible,
   Anthropic and OpenCode-local request paths, auth headers, bodies and response
   parsing without external network access.

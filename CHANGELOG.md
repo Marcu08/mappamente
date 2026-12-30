@@ -44,6 +44,10 @@ All notable changes to Mappamente are documented here.
   arrow badge on the canvas that opens the target with the system default app,
   and the MCP `update_node` tool accepts the same field. `.mappa` stays schema
   version 1 because the field is optional and omitted when absent.
+- **Settings window**: `Ctrl+,` (or **⋯ → Settings…**) opens a single window
+  with default theme (including follow-system), dot grid, animations, UI
+  language and a localized keyboard-shortcut reference. Changes apply
+  immediately and persist in `ui.conf`.
 - **Canvas fold handle**: every branching node shows a screen-space circular
   handle on its right edge; clicking it collapses or expands the branch
   (plus/minus glyph, accent fill when folded, pointing-hand cursor) without

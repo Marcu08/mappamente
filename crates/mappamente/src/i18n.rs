@@ -161,6 +161,36 @@ texts! {
     EditDuplicate: "Duplicate", "Duplica";
     EditSelectAll: "Select all (Ctrl+A)", "Seleziona tutto (Ctrl+A)";
     MenuSearch: "Search… (Ctrl+F)", "Cerca… (Ctrl+F)";
+    MenuSettings: "Settings…", "Impostazioni…";
+
+    // Settings window.
+    SettingsTitle: "Settings", "Impostazioni";
+    SettingsSectionAppearance: "Appearance", "Aspetto";
+    SettingsTheme: "Default theme", "Tema predefinito";
+    SettingsThemeSystem: "Follow system", "Segui il sistema";
+    SettingsThemeHelp: "A theme chosen here also applies to the current map; Follow system only affects new maps.", "Un tema scelto qui vale anche per la mappa corrente; Segui il sistema vale solo per le nuove mappe.";
+    SettingsSectionView: "View", "Vista";
+    SettingsSectionLanguage: "Language", "Lingua";
+    SettingsLanguageHelp: "The interface changes immediately.", "L'interfaccia cambia subito.";
+    SettingsSectionShortcuts: "Keyboard shortcuts", "Scorciatoie da tastiera";
+    ShortcutEditNode: "Edit selected node", "Modifica il nodo selezionato";
+    ShortcutAddChild: "Add child", "Aggiungi figlio";
+    ShortcutAddSibling: "Add sibling", "Aggiungi fratello";
+    ShortcutDeleteBranch: "Delete branch", "Elimina ramo";
+    ShortcutUndoRedo: "Undo / redo", "Annulla / ripeti";
+    ShortcutSave: "Save / save as", "Salva / salva con nome";
+    ShortcutOpenNew: "Open / new map", "Apri / nuova mappa";
+    ShortcutFit: "Fit map", "Adatta mappa";
+    ShortcutNodePanel: "Node panel", "Pannello nodo";
+    ShortcutAi: "AI assistant", "Assistente AI";
+    ShortcutSources: "Sources", "Fonti";
+    ShortcutSearch: "Search / next / previous match", "Cerca / risultato successivo / precedente";
+    ShortcutClipboard: "Copy / cut / paste", "Copia / taglia / incolla";
+    ShortcutDuplicate: "Duplicate branch", "Duplica ramo";
+    ShortcutSelectAll: "Select all nodes", "Seleziona tutto";
+    ShortcutMultiSelect: "Toggle node in selection", "Aggiungi/togli nodo dalla selezione";
+    ShortcutSettings: "Open / close settings", "Apri / chiudi impostazioni";
+    ShortcutPanZoom: "Pan / zoom", "Sposta / zoom";
     MenuLayout: "Layout", "Disposizione";
     ResetPositions: "Reset automatic positions", "Ripristina posizioni automatiche";
     MenuTheme: "Theme", "Tema";

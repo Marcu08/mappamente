@@ -176,6 +176,7 @@ Windows installation without that runtime was not tested in this environment.
 | Select all nodes | `Ctrl+A` |
 | Search | `Ctrl+F` |
 | Next / previous match | `F3` or `Enter` / `Shift+F3` or `Shift+Enter` |
+| Settings | `Ctrl+,` |
 | Save / save as | `Ctrl+S` / `Ctrl+Shift+S` |
 | Open / new | `Ctrl+O` / `Ctrl+N` |
 | Fit the map | `F` |
@@ -549,8 +550,12 @@ to launch the URL or open the local file with the system default app, and
   document. PNG and JPEG are capped at 16,384 px per side and 64,000,000 pixels
   total.
 - **Interface language:** the whole UI is available in English and Italian. It
-  follows the OS language by default and can be switched from **⋯ → Language**;
-  the choice is stored in `ui.conf`.
+  follows the OS language by default and can be switched from **⋯ → Language**
+  or the settings window; the choice is stored in `ui.conf`.
+- **Settings window:** `Ctrl+,` or **⋯ → Settings…** opens one window for the
+  default theme (including follow-system), dot grid, animations, language and
+  a localized keyboard-shortcut reference. Changes apply immediately and are
+  persisted in `ui.conf`.
 - **Engineering:** CI matrix for Linux/Windows/macOS, `clippy -D warnings`,
   rustdoc clean, dual license.
 

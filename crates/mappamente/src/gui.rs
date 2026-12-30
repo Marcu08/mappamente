@@ -305,6 +305,7 @@ struct MappamenteApp {
     branching: HashSet<String>,
     /// Whether the node inspector panel is visible.
     node_panel_open: bool,
+    settings_open: bool,
     note_edit: Option<NodeNoteEdit>,
     link_edit: Option<NodeNoteEdit>,
     /// Internal subtree clipboard for copy/cut/paste in this session.
@@ -475,6 +476,7 @@ impl MappamenteApp {
             linked,
             branching,
             node_panel_open: false,
+            settings_open: false,
             note_edit: None,
             link_edit: None,
             node_clipboard: None,
@@ -2507,6 +2509,206 @@ impl MappamenteApp {
         }
     }
 
+    fn choose_theme(&mut self, choice: Option<&str>) {
+        match choice {
+            Some(name) => {
+                self.prefs.theme = Some(name.to_owned());
+                self.prefs.save_in(self.config.as_ref());
+                if name != self.theme {
+                    self.set_theme(name);
+                }
+            }
+            None => {
+                self.prefs.theme = None;
+                self.prefs.save_in(self.config.as_ref());
+            }
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let tokens = self.tokens;
+        let lang = self.lang;
+        let mut open = self.settings_open;
+        let mut chosen_theme: Option<Option<String>> = None;
+        let mut grid = self.prefs.grid;
+        let mut animations = self.prefs.animations;
+        let mut grid_changed = false;
+        let mut animations_changed = false;
+        let mut chosen_language: Option<&'static str> = None;
+        let current_theme_pref = self.prefs.theme.clone();
+        let current_language = self.prefs.language.clone();
+
+        egui::Window::new(Text::SettingsTitle.get(lang))
+            .id(egui::Id::unique("mappamente_settings"))
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(540.0)
+            .min_width(420.0)
+            .frame(
+                egui::Frame::default()
+                    .fill(tokens.bg)
+                    .stroke(Stroke::new(1.0, tokens.border))
+                    .corner_radius(CornerRadius::same(style::RADIUS_PANEL))
+                    .shadow(tokens.floating_shadow())
+                    .inner_margin(egui::Margin::symmetric(16, 14)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(Text::SettingsSectionAppearance.get(lang))
+                        .strong()
+                        .size(style::FONT_BODY)
+                        .color(tokens.text),
+                );
+                ui.add_space(style::SPACE_1);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(
+                            current_theme_pref.is_none(),
+                            Text::SettingsThemeSystem.get(lang),
+                        )
+                        .clicked()
+                    {
+                        chosen_theme = Some(None);
+                    }
+                    for name in Palette::NAMES {
+                        if ui
+                            .selectable_label(
+                                current_theme_pref.as_deref() == Some(name),
+                                theme_label(lang, name),
+                            )
+                            .clicked()
+                        {
+                            chosen_theme = Some(Some(name.to_owned()));
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(Text::SettingsThemeHelp.get(lang))
+                        .size(style::FONT_SMALL)
+                        .color(tokens.text_faint),
+                );
+                ui.add_space(style::SPACE_3);
+
+                ui.label(
+                    RichText::new(Text::SettingsSectionView.get(lang))
+                        .strong()
+                        .size(style::FONT_BODY)
+                        .color(tokens.text),
+                );
+                ui.add_space(style::SPACE_1);
+                if ui.checkbox(&mut grid, Text::DotGrid.get(lang)).changed() {
+                    grid_changed = true;
+                }
+                if ui
+                    .checkbox(&mut animations, Text::Animations.get(lang))
+                    .changed()
+                {
+                    animations_changed = true;
+                }
+                ui.add_space(style::SPACE_3);
+
+                ui.label(
+                    RichText::new(Text::SettingsSectionLanguage.get(lang))
+                        .strong()
+                        .size(style::FONT_BODY)
+                        .color(tokens.text),
+                );
+                ui.add_space(style::SPACE_1);
+                ui.horizontal_wrapped(|ui| {
+                    for (pref, label) in [
+                        ("system", Text::LanguageSystem.get(lang)),
+                        ("it", Lang::It.label()),
+                        ("en", Lang::En.label()),
+                    ] {
+                        if ui
+                            .selectable_label(current_language == pref, label)
+                            .clicked()
+                        {
+                            chosen_language = Some(pref);
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(Text::SettingsLanguageHelp.get(lang))
+                        .size(style::FONT_SMALL)
+                        .color(tokens.text_faint),
+                );
+                ui.add_space(style::SPACE_3);
+
+                ui.label(
+                    RichText::new(Text::SettingsSectionShortcuts.get(lang))
+                        .strong()
+                        .size(style::FONT_BODY)
+                        .color(tokens.text),
+                );
+                ui.add_space(style::SPACE_1);
+                egui::ScrollArea::vertical()
+                    .max_height(230.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("mappamente_shortcuts_grid")
+                            .num_columns(2)
+                            .spacing([18.0, 6.0])
+                            .show(ui, |ui| {
+                                let rows: [(&str, Text); 18] = [
+                                    ("F2 / double-click", Text::ShortcutEditNode),
+                                    ("Tab", Text::ShortcutAddChild),
+                                    ("Enter", Text::ShortcutAddSibling),
+                                    ("Delete / Backspace", Text::ShortcutDeleteBranch),
+                                    ("Ctrl+Z / Ctrl+Shift+Z", Text::ShortcutUndoRedo),
+                                    ("Ctrl+S / Ctrl+Shift+S", Text::ShortcutSave),
+                                    ("Ctrl+O / Ctrl+N", Text::ShortcutOpenNew),
+                                    ("F", Text::ShortcutFit),
+                                    ("Ctrl+Shift+I", Text::ShortcutNodePanel),
+                                    ("Ctrl+Shift+A", Text::ShortcutAi),
+                                    ("Ctrl+Shift+F", Text::ShortcutSources),
+                                    ("Ctrl+F / F3", Text::ShortcutSearch),
+                                    ("Ctrl+C / Ctrl+X / Ctrl+V", Text::ShortcutClipboard),
+                                    ("Ctrl+D", Text::ShortcutDuplicate),
+                                    ("Ctrl+A", Text::ShortcutSelectAll),
+                                    ("Ctrl+click / Shift+click", Text::ShortcutMultiSelect),
+                                    ("Ctrl+,", Text::ShortcutSettings),
+                                    ("Wheel / drag", Text::ShortcutPanZoom),
+                                ];
+                                for (keys, description) in rows {
+                                    ui.label(
+                                        RichText::new(keys)
+                                            .monospace()
+                                            .size(style::FONT_SMALL)
+                                            .color(tokens.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(description.get(lang))
+                                            .size(style::FONT_SMALL)
+                                            .color(tokens.text_muted),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+
+        self.settings_open = open;
+        if let Some(choice) = chosen_theme {
+            self.choose_theme(choice.as_deref());
+        }
+        if grid_changed {
+            self.prefs.grid = grid;
+            self.prefs.save_in(self.config.as_ref());
+        }
+        if animations_changed {
+            self.prefs.animations = animations;
+            self.applied_style = None;
+            self.prefs.save_in(self.config.as_ref());
+        }
+        if let Some(pref) = chosen_language {
+            self.set_language(pref);
+        }
+    }
+
     fn sources_window(&mut self, ctx: &egui::Context) {
         if !self.sources_open {
             return;
@@ -3129,6 +3331,12 @@ impl MappamenteApp {
         if context.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::A)) {
             self.select_all();
         }
+        if context.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma)) {
+            if !self.settings_open {
+                self.commit_editing();
+            }
+            self.settings_open = !self.settings_open;
+        }
         let shift_only = Modifiers {
             shift: true,
             ..Default::default()
@@ -3663,6 +3871,11 @@ impl MappamenteApp {
                                     }
                                     if ui.button(Text::MenuSaveAs.get(lang)).clicked() {
                                         self.save_as();
+                                        ui.close();
+                                    }
+                                    if ui.button(Text::MenuSettings.get(lang)).clicked() {
+                                        self.commit_editing();
+                                        self.settings_open = true;
                                         ui.close();
                                     }
                                     #[cfg(windows)]
@@ -5244,6 +5457,7 @@ impl eframe::App for MappamenteApp {
         self.toolbar(ui);
         self.canvas(ui);
         self.sources_window(ui.ctx());
+        self.settings_window(ui.ctx());
         self.update_window_title(ui.ctx());
     }
 }
@@ -6687,6 +6901,42 @@ mod tests {
         assert!(app.toggle_fold_at(root_handle, viewport));
         assert!(!app.map().find(&root).unwrap().collapsed);
         assert_eq!(app.layout.len(), 3);
+    }
+
+    #[test]
+    fn settings_window_renders_and_theme_choice_updates_preferences() {
+        let directory = document_temp_dir("settings");
+        let config = ConfigDir::new(directory.clone());
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), Some(config));
+        app.new_map();
+        app.settings_open = true;
+        let context = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 600.0),
+            )),
+            max_texture_side: Some(8192),
+            ..Default::default()
+        };
+        let mut output = context.run_ui(raw, |ui| app.settings_window(ui.ctx()));
+        output.textures_delta.clear();
+        assert!(app.settings_open);
+
+        app.choose_theme(Some("ocean"));
+        assert_eq!(app.theme, "ocean");
+        assert_eq!(app.map().theme, "ocean");
+        assert_eq!(app.prefs.theme.as_deref(), Some("ocean"));
+        let saved = std::fs::read_to_string(directory.join("ui.conf")).unwrap();
+        assert!(saved.contains("theme=ocean"), "{saved}");
+
+        app.choose_theme(None);
+        assert_eq!(app.prefs.theme, None);
+        // The current document keeps its theme until changed explicitly.
+        assert_eq!(app.map().theme, "ocean");
+        let saved = std::fs::read_to_string(directory.join("ui.conf")).unwrap();
+        assert!(saved.contains("theme=system"), "{saved}");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

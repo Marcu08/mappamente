@@ -44,6 +44,11 @@ All notable changes to Mappamente are documented here.
   arrow badge on the canvas that opens the target with the system default app,
   and the MCP `update_node` tool accepts the same field. `.mappa` stays schema
   version 1 because the field is optional and omitted when absent.
+- **Canvas fold handle**: every branching node shows a screen-space circular
+  handle on its right edge; clicking it collapses or expands the branch
+  (plus/minus glyph, accent fill when folded, pointing-hand cursor) without
+  opening the node panel. The old collapsed-only dot and the note indicator
+  were moved so the handle never covers them.
 - **Distribution**: `packaging/windows/mappamente.iss` (per-user Inno Setup
   installer with shortcuts and `.mappa` association),
   `packaging/macos/build-app.sh` + `Info.plist.in` (`.app` with `.icns`,

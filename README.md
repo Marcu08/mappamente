@@ -505,7 +505,10 @@ to launch the URL or open the local file with the system default app, and
   to edit its note, link, pick one of the eight accent colors or reset it to
   automatic, and fold/unfold its branch. Nodes with a note show a small dot on
   the canvas and nodes with a link show a clickable arrow badge that opens the
-  URL or local file with the system default application.
+  URL or local file with the system default application. Every node with
+  children shows a round **fold handle** on its right edge: click it to
+  collapse the branch (plus sign) or expand it again (minus sign) without
+  opening the panel.
 - **Branch clipboard:** copy, cut, paste and duplicate whole subtrees with
   `Ctrl+C`/`Ctrl+X`/`Ctrl+V`/`Ctrl+D` or from the **⋯** menu. Pasted copies get
   fresh IDs, keep notes, colors and folded state, drop manual positions so the

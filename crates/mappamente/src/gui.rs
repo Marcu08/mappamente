@@ -301,6 +301,8 @@ struct MappamenteApp {
     noted: HashSet<String>,
     /// Ids of nodes with an external link, for the canvas badge.
     linked: HashSet<String>,
+    /// Ids of nodes with children, for the canvas fold handle.
+    branching: HashSet<String>,
     /// Whether the node inspector panel is visible.
     node_panel_open: bool,
     note_edit: Option<NodeNoteEdit>,
@@ -448,6 +450,7 @@ impl MappamenteApp {
         let branch_of = collect_branches(&map);
         let noted = collect_noted(&map);
         let linked = collect_linked(&map);
+        let branching = collect_branching(&map);
         let editor = Editor::new(map);
         let mut file_watcher = FileWatcher::new();
         if let Some(path) = &path {
@@ -470,6 +473,7 @@ impl MappamenteApp {
             branch_of,
             noted,
             linked,
+            branching,
             node_panel_open: false,
             note_edit: None,
             link_edit: None,
@@ -642,6 +646,7 @@ impl MappamenteApp {
                 self.branch_of = collect_branches(&map);
                 self.noted = collect_noted(&map);
                 self.linked = collect_linked(&map);
+                self.branching = collect_branching(&map);
                 self.note_edit = None;
                 self.link_edit = None;
                 self.select_single(map.root.id.clone());
@@ -1490,6 +1495,7 @@ impl MappamenteApp {
         self.branch_of = collect_branches(&map);
         self.noted = collect_noted(&map);
         self.linked = collect_linked(&map);
+        self.branching = collect_branching(&map);
         self.note_edit = None;
         self.link_edit = None;
         self.select_single(map.root.id.clone());
@@ -1671,6 +1677,7 @@ impl MappamenteApp {
         self.branch_of = collect_branches(&map);
         self.noted = collect_noted(&map);
         self.linked = collect_linked(&map);
+        self.branching = collect_branching(&map);
         self.note_edit = None;
         self.link_edit = None;
         self.select_single(map.root.id.clone());
@@ -1713,13 +1720,24 @@ impl MappamenteApp {
         let editing = self.editing.as_ref().map(|state| state.id.clone());
         let drag = self.drag.as_ref().map(|state| state.id.clone());
 
-        let (colors, branches, noted, linked, layout, hovered_valid, editing_valid, drag_valid) = {
+        let (
+            colors,
+            branches,
+            noted,
+            linked,
+            branching,
+            layout,
+            hovered_valid,
+            editing_valid,
+            drag_valid,
+        ) = {
             let map = self.map();
             (
                 collect_colors(map),
                 collect_branches(map),
                 collect_noted(map),
                 collect_linked(map),
+                collect_branching(map),
                 compute_layout(map, self.kind),
                 hovered.as_deref().is_some_and(|id| map.find(id).is_some()),
                 editing.as_deref().is_some_and(|id| map.find(id).is_some()),
@@ -1731,6 +1749,7 @@ impl MappamenteApp {
         self.branch_of = branches;
         self.noted = noted;
         self.linked = linked;
+        self.branching = branching;
         self.layout = layout;
         // Selected ids must stay visible: collapsing or deleting a branch drops
         // hidden descendants and promotes another selected node if the primary
@@ -1965,6 +1984,24 @@ impl MappamenteApp {
                 .contains(position)
                 .then(|| node.id.clone())
         })
+    }
+
+    fn fold_handle_at(&self, position: egui::Pos2, viewport: egui::Rect) -> Option<NodeId> {
+        self.layout.nodes.iter().rev().find_map(|node| {
+            if !self.branching.contains(&node.id) {
+                return None;
+            }
+            let center = fold_handle_center(self.to_screen_rect(node.rect, viewport));
+            (position.distance(center) <= FOLD_HANDLE_HIT_RADIUS).then(|| node.id.clone())
+        })
+    }
+
+    fn toggle_fold_at(&mut self, position: egui::Pos2, viewport: egui::Rect) -> bool {
+        let Some(id) = self.fold_handle_at(position, viewport) else {
+            return false;
+        };
+        self.select_single(id.clone());
+        self.toggle_node_collapsed(&id)
     }
 
     fn set_nodes_color(&mut self, ids: &[NodeId], color: Option<&str>) -> bool {
@@ -4230,7 +4267,7 @@ impl MappamenteApp {
 
             self.paint_grid(&painter, viewport);
             self.paint_edges(&painter, viewport);
-            self.paint_nodes(ui.ctx(), &painter, viewport, now);
+            self.paint_nodes(ui.ctx(), &painter, viewport, now, pointer);
             self.paint_drop_indicator(&painter, viewport, pointer);
             self.show_editor(ui, viewport);
             self.paint_status(&painter, viewport);
@@ -4253,6 +4290,15 @@ impl MappamenteApp {
             self.drag = None;
             self.select_single(id.clone());
             self.open_node_link(&id);
+            return;
+        }
+
+        if response.clicked_by(egui::PointerButton::Primary)
+            && let Some(position) = pointer
+            && self.fold_handle_at(position, viewport).is_some()
+        {
+            self.drag = None;
+            self.toggle_fold_at(position, viewport);
             return;
         }
 
@@ -4375,7 +4421,9 @@ impl MappamenteApp {
         if let Some(position) = pointer {
             let cursor = if self.drag.is_some() {
                 egui::CursorIcon::Grabbing
-            } else if self.link_badge_at(position, viewport).is_some() {
+            } else if self.link_badge_at(position, viewport).is_some()
+                || self.fold_handle_at(position, viewport).is_some()
+            {
                 egui::CursorIcon::PointingHand
             } else if self.node_at(position, viewport).is_some() {
                 egui::CursorIcon::Grab
@@ -4530,6 +4578,7 @@ impl MappamenteApp {
         painter: &egui::Painter,
         viewport: egui::Rect,
         now: f64,
+        pointer: Option<egui::Pos2>,
     ) {
         let text_size = style::FONT_NODE * self.zoom;
         let mut selected_set: HashSet<&str> = HashSet::new();
@@ -4688,28 +4737,60 @@ impl MappamenteApp {
                 }
             }
 
-            if node.collapsed {
-                let position = self.to_screen(
-                    mappamente_core::Point::new(node.rect.right() - 10.0, node.rect.center().y),
-                    viewport,
-                );
-                painter.circle_filled(
-                    position,
-                    (4.0 * self.zoom).clamp(1.5, 5.0),
-                    style::fade(style::mix(base_fill, base_text, 0.75), appear),
-                );
-            }
             if self.noted.contains(&node.id) {
-                let offset = if node.collapsed { 18.0 } else { 10.0 };
                 let position = self.to_screen(
-                    mappamente_core::Point::new(node.rect.right() - offset, node.rect.center().y),
+                    mappamente_core::Point::new(node.rect.x + 6.5, node.rect.center().y),
                     viewport,
                 );
                 painter.circle_filled(
                     position,
-                    (2.8 * self.zoom).clamp(1.2, 3.6),
+                    (2.5 * self.zoom).clamp(1.2, 3.4),
                     style::fade(style::mix(base_fill, base_text, 0.6), appear),
                 );
+            }
+            if self.branching.contains(&node.id) {
+                let center = fold_handle_center(screen_rect);
+                let hovered = pointer.is_some_and(|p| p.distance(center) <= FOLD_HANDLE_HIT_RADIUS);
+                let fill = if node.collapsed {
+                    self.tokens.accent
+                } else if hovered {
+                    self.tokens.accent_soft
+                } else {
+                    self.tokens.surface
+                };
+                let border = if node.collapsed || hovered {
+                    self.tokens.accent
+                } else {
+                    self.tokens.border_strong
+                };
+                let glyph = if node.collapsed {
+                    self.tokens.accent_text
+                } else {
+                    self.tokens.text
+                };
+                painter.circle_filled(center, FOLD_HANDLE_RADIUS, style::fade(fill, appear));
+                painter.circle_stroke(
+                    center,
+                    FOLD_HANDLE_RADIUS,
+                    Stroke::new(1.2, style::fade(border, appear)),
+                );
+                let stroke = Stroke::new(1.6, style::fade(glyph, appear));
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x - 3.2, center.y),
+                        egui::pos2(center.x + 3.2, center.y),
+                    ],
+                    stroke,
+                );
+                if node.collapsed {
+                    painter.line_segment(
+                        [
+                            egui::pos2(center.x, center.y - 3.2),
+                            egui::pos2(center.x, center.y + 3.2),
+                        ],
+                        stroke,
+                    );
+                }
             }
             if self.linked.contains(&node.id) {
                 let badge = link_badge_rect(screen_rect);
@@ -5303,6 +5384,18 @@ fn collect_linked(map: &MindMap) -> HashSet<String> {
     out
 }
 
+fn collect_branching(map: &MindMap) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut stack = vec![&map.root];
+    while let Some(node) = stack.pop() {
+        if !node.children.is_empty() {
+            out.insert(node.id.clone());
+        }
+        stack.extend(node.children.iter());
+    }
+    out
+}
+
 /// Screen-space badge anchored to a node's top-right corner.
 fn link_badge_rect(screen_rect: egui::Rect) -> egui::Rect {
     egui::Rect::from_center_size(
@@ -5310,6 +5403,14 @@ fn link_badge_rect(screen_rect: egui::Rect) -> egui::Rect {
         egui::vec2(18.0, 18.0),
     )
 }
+
+/// Screen-space fold handle anchored to the middle of a node's right edge.
+fn fold_handle_center(screen_rect: egui::Rect) -> egui::Pos2 {
+    egui::pos2(screen_rect.right(), screen_rect.center().y)
+}
+
+const FOLD_HANDLE_RADIUS: f32 = 7.5;
+const FOLD_HANDLE_HIT_RADIUS: f32 = 11.0;
 
 fn collect_colors(map: &MindMap) -> HashMap<String, Color32> {
     let mut out = HashMap::with_capacity(map.node_count());
@@ -6545,6 +6646,47 @@ mod tests {
             "unexpected error: {:?}",
             app.error
         );
+    }
+
+    #[test]
+    fn fold_handle_toggles_branches_from_the_canvas() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let child = app
+            .apply("child", |map| map.add_child(&root, "Child"))
+            .unwrap();
+        let leaf = app
+            .apply("leaf", |map| map.add_child(&child, "Leaf"))
+            .unwrap();
+        assert!(app.branching.contains(&root));
+        assert!(app.branching.contains(&child));
+        assert!(!app.branching.contains(&leaf));
+
+        let context = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        app.prefs.animations = false;
+        app.begin_fit(&context, viewport);
+        let root_handle =
+            fold_handle_center(app.to_screen_rect(app.layout.get(&root).unwrap().rect, viewport));
+        let leaf_handle =
+            fold_handle_center(app.to_screen_rect(app.layout.get(&leaf).unwrap().rect, viewport));
+        assert_eq!(
+            app.fold_handle_at(root_handle, viewport),
+            Some(root.clone())
+        );
+        assert_eq!(app.fold_handle_at(leaf_handle, viewport), None);
+
+        assert!(app.toggle_fold_at(root_handle, viewport));
+        assert!(app.map().find(&root).unwrap().collapsed);
+        assert_eq!(app.layout.len(), 1);
+        assert!(app.layout.get(&leaf).is_none());
+
+        let root_handle =
+            fold_handle_center(app.to_screen_rect(app.layout.get(&root).unwrap().rect, viewport));
+        assert!(app.toggle_fold_at(root_handle, viewport));
+        assert!(!app.map().find(&root).unwrap().collapsed);
+        assert_eq!(app.layout.len(), 3);
     }
 
     #[test]

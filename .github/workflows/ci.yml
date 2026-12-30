@@ -3,7 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -88,6 +90,17 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact: macos-arm64
+    env:
+      # Signing secrets are optional; empty values keep the unsigned fallback.
+      WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
+      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+      MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      MACOS_KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+      MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+      MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+      MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+      MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -136,6 +149,23 @@ jobs:
             -Exe "target/${{ matrix.target }}/release/mappamente-desktop.exe" `
             -Icon "assets/mappamente.ico"
 
+      - name: Sign Windows binaries (optional)
+        if: runner.os == 'Windows' && env.WINDOWS_CERTIFICATE_PFX_BASE64 != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pfx = Join-Path $env:RUNNER_TEMP 'mappamente-signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env.WINDOWS_CERTIFICATE_PFX_BASE64))
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe was not found in the Windows SDK' }
+          foreach ($exe in @('mappamente-desktop.exe', 'mappamente.exe', 'mappamente-mcp.exe')) {
+            $path = "target/${{ matrix.target }}/release/$exe"
+            & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 $path
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for $exe" }
+          }
+          Remove-Item $pfx -Force
+
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -158,6 +188,43 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
 
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) {
+            $found = Get-ChildItem 'C:\Program Files*\Inno Setup*\ISCC.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $iscc = $found.FullName } else {
+              choco install innosetup --no-progress -y
+              $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+            }
+          }
+          & $iscc "/DAppVersion=$env:APP_VERSION" "/DRepoRoot=$env:GITHUB_WORKSPACE" "/DBinDir=$env:GITHUB_WORKSPACE\target\${{ matrix.target }}\release" "$env:GITHUB_WORKSPACE\packaging\windows\mappamente.iss"
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed' }
+          $installer = "Mappamente-$env:APP_VERSION-windows-x64-setup.exe"
+          if (-not (Test-Path $installer)) { throw "installer not found: $installer" }
+          $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
+          "$hash  $installer" | Out-File -Encoding ascii "$installer.sha256"
+
+      - name: Sign Windows installer (optional)
+        if: runner.os == 'Windows' && env.WINDOWS_CERTIFICATE_PFX_BASE64 != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = "Mappamente-$env:APP_VERSION-windows-x64-setup.exe"
+          $pfx = Join-Path $env:RUNNER_TEMP 'mappamente-signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_PFX_BASE64))
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe was not found in the Windows SDK' }
+          & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 $installer
+          if ($LASTEXITCODE -ne 0) { throw 'signtool failed for the installer' }
+          Remove-Item $pfx -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
+          "$hash  $installer" | Out-File -Encoding ascii "$installer.sha256"
+
       - name: Package Linux
         if: runner.os == 'Linux'
         shell: bash
@@ -174,21 +241,41 @@ jobs:
           tar -czf "$archive" -C "$stage" .
           sha256sum "$archive" > "$archive.sha256"
 
+      - name: Build Linux .deb package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x packaging/linux/build-deb.sh
+          bash packaging/linux/build-deb.sh "target/${{ matrix.target }}/release" "$APP_VERSION" "amd64" "$PWD" "$PWD"
+          deb="Mappamente-${APP_VERSION}-linux-x64.deb"
+          sha256sum "$deb" > "$deb.sha256"
+
+      - name: Import macOS signing certificate (optional)
+        if: runner.os == 'macOS' && env.MACOS_CERTIFICATE_P12_BASE64 != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/mappamente-signing.keychain-db"
+          KEYCHAIN_PASSWORD="${MACOS_KEYCHAIN_PASSWORD:-$(openssl rand -hex 24)}"
+          printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | openssl base64 -d -A > "$RUNNER_TEMP/mappamente-signing.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/mappamente-signing.p12" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+
       - name: Package macOS
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          archive="Mappamente-${APP_VERSION}-macos-arm64.zip"
-          stage="$(mktemp -d)"
-          mkdir -p "$stage/docs"
-          cp "target/${{ matrix.target }}/release/mappamente-desktop" "$stage/mappamente-desktop"
-          cp "target/${{ matrix.target }}/release/mappamente" "$stage/mappamente"
-          cp "target/${{ matrix.target }}/release/mappamente-mcp" "$stage/mappamente-mcp"
-          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$stage/"
-          cp docs/BUILDING.md docs/cli.md docs/design.md docs/file-format.md docs/logo.svg docs/preview.png docs/preview-dark.png "$stage/docs/"
-          (cd "$stage" && zip -q -r "$GITHUB_WORKSPACE/$archive" .)
-          (cd "$GITHUB_WORKSPACE" && shasum -a 256 "$archive" > "$archive.sha256")
+          chmod +x packaging/macos/build-app.sh
+          bash packaging/macos/build-app.sh "target/${{ matrix.target }}/release" "$APP_VERSION" "$PWD" "$PWD" macos-arm64
+          for file in "Mappamente-${APP_VERSION}-macos-arm64.zip" "Mappamente-${APP_VERSION}-macos-arm64.dmg"; do
+            shasum -a 256 "$file" > "$file.sha256"
+          done
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -197,6 +284,9 @@ jobs:
           path: |
             Mappamente-*.zip
             Mappamente-*.tar.gz
+            Mappamente-*.deb
+            Mappamente-*.dmg
+            Mappamente-*.exe
             Mappamente-*.sha256
           if-no-files-found: error
 
@@ -233,3 +323,43 @@ jobs:
 
       - name: Check licenses, bans and sources
         run: cargo deny check licenses bans sources advisories
+
+  release:
+    name: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [package, security]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+    steps:
+      - name: Download build artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p release-download release-assets
+          gh run download "${{ github.run_id }}" --dir release-download
+          find release-download -type f -exec cp {} release-assets/ \;
+          ls -l release-assets
+
+      - name: Generate checksums and optional signature
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          if [ -n "${RELEASE_SIGNING_KEY:-}" ]; then
+            printf '%s' "$RELEASE_SIGNING_KEY" | gpg --batch --import
+            gpg --batch --yes --armor --detach-sign --output SHA256SUMS.txt.asc SHA256SUMS.txt
+          fi
+
+      - name: Publish GitHub Release
+        run: |
+          set -euo pipefail
+          tag="${{ github.ref_name }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release-assets/* --clobber
+          else
+            gh release create "$tag" release-assets/* --title "Mappamente ${tag#v}" --generate-notes --verify-tag
+          fi

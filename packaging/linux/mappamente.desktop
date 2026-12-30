@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Mappamente
+Comment=Mind maps, charted.
+Exec=mappamente-desktop %F
+Icon=mappamente
+Terminal=false
+Categories=Office;Graphics;
+MimeType=application/vnd.mappa+json;
+StartupNotify=true
+StartupWMClass=mappamente

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/vnd.mappa+json">
+    <comment>Mappamente mind map</comment>
+    <sub-class-of type="application/json"/>
+    <glob pattern="*.mappa"/>
+    <icon name="mappamente"/>
+  </mime-type>
+</mime-info>

@@ -2,7 +2,7 @@
 
 All notable changes to Mappamente are documented here.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-31
 
 ### Added
 
@@ -352,6 +352,7 @@ First public version.
 - Windows binaries are the only pre-built release artifacts; other platforms
   build from source.
 
+[0.5.0]: https://github.com/Marcu08/mappamente/releases/tag/v0.5.0
 [0.4.0]: https://github.com/Marcu08/mappamente/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Marcu08/mappamente/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Marcu08/mappamente/releases/tag/v0.2.0

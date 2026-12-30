@@ -7,7 +7,7 @@
 **Mind maps, charted.**
 
 [![CI](https://github.com/Marcu08/mappamente/actions/workflows/ci.yml/badge.svg)](https://github.com/Marcu08/mappamente/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.4.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.5.0-blue)](CHANGELOG.md)
 [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
@@ -26,12 +26,13 @@ name combines *mappa* (map) and *mente* (mind). It is built to stay small: a
 native window, no WebView, plain JSON files you can read and diff, and a CLI
 you can script. Editing, layout, themes and undo are local and instant.
 
-> **v0.4.0** hardens document replacement, AI previews and recovery on top of the
-> 0.3.0 Home launcher and export work. It adds explicit NewDocument and
-> ReplaceDocument AI modes, requires confirmation before any preview is applied,
-> preserves the file path through replacement, detects external changes while
-> the app is idle, and bounds provider response bodies. The `.mappa` schema stays
-> at version 1.
+> **v0.5.0** completes the editing experience: untitled draft recovery, a node
+> inspector (notes, colors, links, folding), subtree clipboard, multi-selection,
+> drag sibling reordering, search, clickable node links and fold handles, a
+> unified settings window, an English/Italian UI, PNG export and copy-as-image.
+> It also adds Windows installer, macOS `.app`/DMG and Linux `.deb` packages,
+> plus tag-driven GitHub Releases with optional signing. The `.mappa` schema
+> stays at version 1.
 
 ## Highlights
 

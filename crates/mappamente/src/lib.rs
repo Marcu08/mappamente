@@ -7,6 +7,7 @@ pub mod export;
 pub mod file_assoc;
 pub mod file_watch;
 pub mod gui;
+pub mod i18n;
 pub mod icons;
 pub mod recent_docs;
 pub mod style;

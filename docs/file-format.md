@@ -22,6 +22,7 @@ field order, so diffs stay readable.
     "id": "n_gq596zks",
     "text": "Central idea",
     "note": "Optional longer note",
+    "link": "https://example.com/reference",
     "color": "#4f8cff",
     "collapsed": false,
     "pos": null,
@@ -64,6 +65,7 @@ field order, so diffs stay readable.
 | `id` | string | yes | Unique node id within the document. |
 | `text` | string | yes | Label. May contain newlines; shown wrapped. |
 | `note` | string | no | Longer note. Omitted when empty. |
+| `link` | string | no | Optional `http`/`https` URL or local file path (max 4,096 characters, no control characters, no other URL schemes such as `javascript:` or `mailto:`). Omitted when absent; empty values clear it. |
 | `color` | string | no | `#RRGGBB` or `#RRGGBBAA` accent color. Omitted when absent. |
 | `collapsed` | boolean | no | Hides the children in the editor. Default `false`. |
 | `pos` | array | no | Manual `[x, y]` top-left position. Omitted when automatic. |
@@ -155,6 +157,11 @@ Recovery files are written atomically and are removed after a successful save.
 On startup, if a recovery file is newer than the saved document, Mappamente
 offers to restore it; it never silently replaces a newer saved file.
 
+Untitled documents have no path, so their autosaved draft is stored as
+`draft.mappa` in the user config directory instead. It uses the same native
+format and is offered on the next start; it is removed after a successful save
+or a confirmed discard.
+
 ## Interoperability
 
 | Format | Direction | Status |
@@ -163,7 +170,7 @@ offers to restore it; it never silently replaces a newer saved file.
 | SVG | export | Implemented (`mappamente render`) |
 | OPML 2.0 | import/export | Planned |
 | FreeMind `.mm` | import/export | Planned |
-| PNG | export | Planned |
+| PNG | export | Implemented |
 
 Markdown parsing requires exactly one root bullet. The first heading, if
 present, becomes the map title; otherwise the root label is used. Notes,

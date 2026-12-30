@@ -88,6 +88,8 @@ pub struct NodeChanges<'a> {
     pub text: Option<&'a str>,
     /// New note.
     pub note: Option<&'a str>,
+    /// New link (http/https URL or local path); an empty string clears it.
+    pub link: Option<&'a str>,
     /// New color; an empty string clears it.
     pub color: Option<&'a str>,
     /// New collapsed state.
@@ -98,6 +100,7 @@ impl NodeChanges<'_> {
     fn is_empty(&self) -> bool {
         self.text.is_none()
             && self.note.is_none()
+            && self.link.is_none()
             && self.color.is_none()
             && self.collapsed.is_none()
     }
@@ -352,6 +355,14 @@ impl MapStore {
             }
             if let Some(note) = changes.note {
                 map.set_note(&target, note)?;
+            }
+            if let Some(link) = changes.link {
+                let link = if link.trim().is_empty() {
+                    None
+                } else {
+                    Some(link)
+                };
+                map.set_link(&target, link)?;
             }
             if let Some(color) = changes.color {
                 let color = if color.is_empty() { None } else { Some(color) };
@@ -843,6 +854,7 @@ mod tests {
                 &NodeChanges {
                     text: Some("Renamed"),
                     note: Some("A note"),
+                    link: Some("https://example.com/docs"),
                     color: Some("#ff8800"),
                     collapsed: Some(true),
                 },
@@ -852,6 +864,7 @@ mod tests {
         let node = mutated.map.find(&first).unwrap();
         assert_eq!(node.text, "Renamed");
         assert_eq!(node.note, "A note");
+        assert_eq!(node.link.as_deref(), Some("https://example.com/docs"));
         assert_eq!(node.color.as_deref(), Some("#ff8800"));
         assert!(node.collapsed);
         assert_eq!(mutated.map.node_count(), 4);

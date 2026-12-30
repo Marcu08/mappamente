@@ -29,6 +29,7 @@ use crate::ai_panel::{AiMode, AiPanel, AiPanelAction};
 use crate::config::ConfigDir;
 use crate::export;
 use crate::file_watch::{FileEvent, FileWatcher, same_path};
+use crate::i18n::{Lang, Text, fill, system_lang};
 use crate::icons::{self, Icon};
 use crate::recent_docs::RecentDocs;
 use crate::style::{self, Tokens};
@@ -51,6 +52,10 @@ const REVISION_POLL_INTERVAL_MS: u64 = 2_000;
 const MARKDOWN_FORCED_HASH_INTERVAL_MS: u64 = 30_000;
 /// Maximum width of the centred launcher column.
 const LAUNCHER_COLUMN_MAX_WIDTH: f32 = 720.0;
+/// Width of the node inspector panel.
+const NODE_PANEL_WIDTH: f32 = 300.0;
+/// Consecutive note edits within this window coalesce into one undo step.
+const NOTE_COALESCE_MS: u64 = 1_200;
 
 /// Opens the editor, optionally loading `initial`.
 pub fn run(initial: Option<PathBuf>) -> Result<()> {
@@ -94,12 +99,35 @@ struct EditingState {
     focus: bool,
 }
 
+/// Buffer for the node inspector note field, bound to one node at a time.
+struct NodeNoteEdit {
+    id: NodeId,
+    buffer: String,
+}
+
 struct DragState {
     id: NodeId,
-    /// Offset from the node's top-left to the pointer, in world coordinates.
-    grab: mappamente_core::Point,
     start_screen: egui::Pos2,
     moved: bool,
+    start_world: mappamente_core::Point,
+    /// Whether the dragged node was already selected when the drag began; if
+    /// not, the selection collapses to it once the pointer really moves.
+    already_selected: bool,
+    /// Root-most selected nodes with their starting world top-left positions.
+    group: Vec<(NodeId, mappamente_core::Point)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropPosition {
+    Before,
+    Inside,
+    After,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DropPlan {
+    target: NodeId,
+    position: DropPosition,
 }
 
 struct FitAnimation {
@@ -113,6 +141,7 @@ struct FitAnimation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExportFormat {
     Svg,
+    Png,
     Pdf,
     Jpeg,
 }
@@ -121,6 +150,7 @@ impl ExportFormat {
     fn label(self) -> &'static str {
         match self {
             Self::Svg => "SVG",
+            Self::Png => "PNG",
             Self::Pdf => "PDF",
             Self::Jpeg => "JPEG",
         }
@@ -129,6 +159,7 @@ impl ExportFormat {
     fn extension(self) -> &'static str {
         match self {
             Self::Svg => "svg",
+            Self::Png => "png",
             Self::Pdf => "pdf",
             Self::Jpeg => "jpg",
         }
@@ -204,6 +235,7 @@ fn spawn_export<F>(
     label: &'static str,
     epoch: u64,
     context: egui::Context,
+    panic_message: &'static str,
     job: F,
 ) -> Receiver<ExportOutcome>
 where
@@ -217,7 +249,7 @@ where
         // failures; normal panics are converted to a user-facing error.
         let result = match catch_unwind(AssertUnwindSafe(job)) {
             Ok(result) => result,
-            Err(_) => Err("esportazione interrotta da un errore interno".to_owned()),
+            Err(_) => Err(panic_message.to_owned()),
         };
         let _ = sender.send(ExportOutcome {
             epoch,
@@ -265,12 +297,30 @@ struct MappamenteApp {
     layout: Layout,
     colors: HashMap<String, Color32>,
     branch_of: HashMap<String, usize>,
+    /// Ids of nodes with a non-empty note, for the canvas indicator.
+    noted: HashSet<String>,
+    /// Ids of nodes with an external link, for the canvas badge.
+    linked: HashSet<String>,
+    /// Whether the node inspector panel is visible.
+    node_panel_open: bool,
+    note_edit: Option<NodeNoteEdit>,
+    link_edit: Option<NodeNoteEdit>,
+    /// Internal subtree clipboard for copy/cut/paste in this session.
+    node_clipboard: Option<Vec<Node>>,
+    search_open: bool,
+    search_focus: bool,
+    search_query: String,
+    search_matches: Vec<NodeId>,
+    search_index: usize,
+    search_bar_height: f32,
     zoom: f32,
     view_center: mappamente_core::Point,
     fit_pending: bool,
     fit_animation: Option<FitAnimation>,
     error: Option<String>,
     selected: Option<NodeId>,
+    /// Additional selected nodes beyond the primary `selected`.
+    extra_selected: Vec<NodeId>,
     hovered: Option<NodeId>,
     editing: Option<EditingState>,
     drag: Option<DragState>,
@@ -287,6 +337,8 @@ struct MappamenteApp {
     source_title_input: String,
     source_location_input: String,
     prefs: UiPrefs,
+    lang: Lang,
+    system_lang: Lang,
     system_theme: Option<String>,
     known_nodes: HashSet<String>,
     node_birth: HashMap<String, f64>,
@@ -295,7 +347,11 @@ struct MappamenteApp {
     last_edit_time_ms: u64,
     last_autosave_time_ms: u64,
     last_recovery_time_ms: u64,
+    /// Whether the untitled draft changed since the last snapshot was written.
+    draft_dirty: bool,
     pending_recovery: Option<RecoveryCandidate>,
+    /// Untitled draft read at startup, offered before any file recovery prompt.
+    pending_draft: Option<MindMap>,
     /// Revision of the file we last loaded or saved: JSON `modified_at` for
     /// native maps, content hash for Markdown. Used as the expected value for
     /// atomic compare-and-save and external-change detection.
@@ -316,6 +372,12 @@ struct MappamenteApp {
     /// Test seam: return a conflict choice without opening a native dialog.
     #[cfg(test)]
     conflict_choice: Option<rfd::MessageDialogResult>,
+    /// Test seam: answer the unsaved-draft prompt without a native dialog.
+    #[cfg(test)]
+    draft_choice: Option<rfd::MessageDialogResult>,
+    /// Test seam: answer the discard-changes prompt without a native dialog.
+    #[cfg(test)]
+    discard_choice: Option<bool>,
     /// Test seam: bypass the native Save As dialog in deterministic tests.
     #[cfg(test)]
     save_as_override: Option<PathBuf>,
@@ -334,6 +396,8 @@ impl MappamenteApp {
         config: Option<ConfigDir>,
     ) -> Self {
         let prefs = UiPrefs::load_in(config.as_ref());
+        let system_lang = system_lang();
+        let lang = prefs.lang_or(system_lang);
         let default_theme = prefs.theme_or(system_theme.as_deref());
         let mut recent = RecentDocs::load_in(config.as_ref());
         let mut error = None;
@@ -341,6 +405,9 @@ impl MappamenteApp {
         // An explicit file (CLI or file association) opens straight into the
         // editor when it loads. If it cannot be opened, fall back to the
         // launcher so the error is shown in the open instead of an empty map.
+        let pending_draft = config
+            .as_ref()
+            .and_then(|dir| io::draft::read_draft(dir.path()).ok().flatten());
         let (map, path, pending_recovery, base_revision) = match initial {
             Some(path) => {
                 let recovery = io::recovery::read_recovery(&path).ok().flatten();
@@ -352,17 +419,21 @@ impl MappamenteApp {
                         (map, Some(path), recovery, Some(revision))
                     }
                     Err(load_error) => {
-                        error = Some(format!("Could not open {}: {load_error}", path.display()));
-                        (blank_map(&default_theme), None, recovery, None)
+                        error = Some(fill(
+                            lang,
+                            Text::ErrorOpen,
+                            &[&path.display().to_string(), &load_error.to_string()],
+                        ));
+                        (blank_map(&default_theme, lang), None, recovery, None)
                     }
                 }
             }
-            None => (blank_map(&default_theme), None, None, None),
+            None => (blank_map(&default_theme, lang), None, None, None),
         };
-        // Keep the editor screen when a recovery snapshot exists even if the
-        // saved file could not be opened: handle_recovery is only called there,
-        // and the snapshot may be the user's only copy.
-        let screen = if path.is_some() || pending_recovery.is_some() {
+        // Keep the editor screen when a recovery snapshot or an untitled draft
+        // exists even if the saved file could not be opened: recovery prompts
+        // only run there, and the snapshot may be the user's only copy.
+        let screen = if path.is_some() || pending_recovery.is_some() || pending_draft.is_some() {
             Screen::Editor
         } else {
             Screen::Launcher
@@ -375,6 +446,8 @@ impl MappamenteApp {
         let layout = compute_layout(&map, kind);
         let colors = collect_colors(&map);
         let branch_of = collect_branches(&map);
+        let noted = collect_noted(&map);
+        let linked = collect_linked(&map);
         let editor = Editor::new(map);
         let mut file_watcher = FileWatcher::new();
         if let Some(path) = &path {
@@ -395,12 +468,25 @@ impl MappamenteApp {
             layout,
             colors,
             branch_of,
+            noted,
+            linked,
+            node_panel_open: false,
+            note_edit: None,
+            link_edit: None,
+            node_clipboard: None,
+            search_open: false,
+            search_focus: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_index: 0,
+            search_bar_height: 0.0,
             zoom: 1.0,
             view_center: mappamente_core::Point::ZERO,
             fit_pending: true,
             fit_animation: None,
             error,
             selected,
+            extra_selected: Vec::new(),
             hovered: None,
             editing: None,
             drag: None,
@@ -417,6 +503,8 @@ impl MappamenteApp {
             source_title_input: String::new(),
             source_location_input: String::new(),
             prefs,
+            lang,
+            system_lang,
             system_theme,
             known_nodes: HashSet::new(),
             node_birth: HashMap::new(),
@@ -425,7 +513,9 @@ impl MappamenteApp {
             last_edit_time_ms: now_ms,
             last_autosave_time_ms: now_ms,
             last_recovery_time_ms: now_ms,
+            draft_dirty: false,
             pending_recovery,
+            pending_draft,
             base_revision,
             last_seen_revision: base_revision,
             diverged_revision: None,
@@ -434,6 +524,10 @@ impl MappamenteApp {
             last_markdown_hash_ms: now_ms,
             #[cfg(test)]
             conflict_choice: None,
+            #[cfg(test)]
+            draft_choice: None,
+            #[cfg(test)]
+            discard_choice: None,
             #[cfg(test)]
             save_as_override: None,
             #[cfg(test)]
@@ -446,13 +540,96 @@ impl MappamenteApp {
         self.editor.map()
     }
 
+    fn is_selected(&self, id: &str) -> bool {
+        self.selected.as_deref() == Some(id)
+            || self.extra_selected.iter().any(|selected| selected == id)
+    }
+
+    fn select_single(&mut self, id: NodeId) {
+        self.selected = Some(id);
+        self.extra_selected.clear();
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.extra_selected.clear();
+    }
+
+    fn select_many(&mut self, ids: Vec<NodeId>) {
+        let mut iter = ids.into_iter();
+        self.selected = iter.next();
+        self.extra_selected = iter.collect();
+    }
+
+    fn toggle_selection(&mut self, id: NodeId) {
+        if self.selected.as_deref() == Some(id.as_str()) {
+            self.selected = if self.extra_selected.is_empty() {
+                None
+            } else {
+                Some(self.extra_selected.remove(0))
+            };
+        } else if let Some(position) = self.extra_selected.iter().position(|other| other == &id) {
+            self.extra_selected.remove(position);
+        } else if self.selected.is_none() {
+            self.selected = Some(id);
+        } else if self.map().find(&id).is_some() {
+            self.extra_selected.push(id);
+        }
+    }
+
+    /// Selected nodes in document order (primary first is not guaranteed).
+    fn selected_in_document_order(&self) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![&self.map().root];
+        while let Some(node) = stack.pop() {
+            if self.is_selected(&node.id) {
+                out.push(node.id.clone());
+            }
+            stack.extend(node.children.iter().rev());
+        }
+        out
+    }
+
+    /// Selected nodes that are not descendants of another selected node, in
+    /// document order: the units a copy, cut, delete, move or duplicate acts on.
+    fn selected_roots(&self) -> Vec<NodeId> {
+        let selected = self.selected_in_document_order();
+        selected
+            .iter()
+            .filter(|id| {
+                !selected
+                    .iter()
+                    .any(|other| other != *id && is_descendant(self.map(), other, id))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn select_all(&mut self) {
+        let mut all = Vec::new();
+        {
+            let mut stack = vec![&self.map().root];
+            while let Some(node) = stack.pop() {
+                all.push(node.id.clone());
+                stack.extend(node.children.iter().rev());
+            }
+        }
+        if !all.is_empty() {
+            self.select_many(all);
+        }
+    }
+
     fn load(&mut self, path: PathBuf) {
         self.commit_editing();
         if !self.confirm_discard() {
             return;
         }
+        let replaced_pathless = self.path.is_none();
         match io::load_path_with_revision(&path) {
             Ok((map, revision)) => {
+                if replaced_pathless {
+                    self.cleanup_draft();
+                }
                 self.remember_path(&path, &map.title);
                 self.screen = Screen::Editor;
                 self.launcher_can_return = false;
@@ -463,7 +640,11 @@ impl MappamenteApp {
                 self.layout = compute_layout(&map, self.kind);
                 self.colors = collect_colors(&map);
                 self.branch_of = collect_branches(&map);
-                self.selected = Some(map.root.id.clone());
+                self.noted = collect_noted(&map);
+                self.linked = collect_linked(&map);
+                self.note_edit = None;
+                self.link_edit = None;
+                self.select_single(map.root.id.clone());
                 self.editor = Editor::new(map);
                 self.cancel_ai_preview();
                 self.reset_export_state();
@@ -490,18 +671,24 @@ impl MappamenteApp {
                 self.last_recovery_time_ms = now;
                 self.last_revision_poll_ms = now;
                 self.last_markdown_hash_ms = now;
+                self.refresh_search_matches();
             }
             Err(error) => {
-                self.error = Some(format!("Could not open {}: {error}", path.display()));
+                self.error = Some(fill(
+                    self.lang,
+                    Text::ErrorOpen,
+                    &[&path.display().to_string(), &error.to_string()],
+                ));
             }
         }
     }
 
     fn pick_file(&mut self) {
+        let lang = self.lang;
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Open a map")
-            .add_filter("Mappamente maps", &["mappa", "json"])
-            .add_filter("Markdown outlines", &["md", "markdown"])
+            .set_title(Text::DialogOpenTitle.get(lang))
+            .add_filter(Text::FilterMaps.get(lang), &["mappa", "json"])
+            .add_filter(Text::FilterMarkdown.get(lang), &["md", "markdown"])
             .pick_file()
         {
             self.load(path);
@@ -511,7 +698,10 @@ impl MappamenteApp {
     /// Creates an empty document.
     fn new_map(&mut self) {
         let theme = self.prefs.theme_or(self.system_theme.as_deref());
-        let mut map = MindMap::new("Untitled map", "Central idea");
+        let mut map = MindMap::new(
+            Text::UntitledMap.get(self.lang),
+            Text::CentralIdea.get(self.lang),
+        );
         map.theme = theme;
         self.replace_document(map);
     }
@@ -519,7 +709,7 @@ impl MappamenteApp {
     /// Explicitly loads the tutorial map. Nothing loads it automatically.
     fn open_guide(&mut self) {
         let theme = self.prefs.theme_or(self.system_theme.as_deref());
-        let map = welcome_map(&theme);
+        let map = welcome_map(&theme, self.lang);
         self.replace_document(map);
     }
 
@@ -529,7 +719,10 @@ impl MappamenteApp {
         if !self.confirm_discard() {
             return;
         }
-        let _ = self.replace_document_confirmed(map, false);
+        let discarded_pathless = self.path.is_none();
+        if self.replace_document_confirmed(map, false).is_ok() && discarded_pathless {
+            self.cleanup_draft();
+        }
     }
 
     /// Rejects a replacement when the on-disk revision is no longer the one
@@ -588,7 +781,7 @@ impl MappamenteApp {
         self.editor.mark_dirty();
         self.screen = Screen::Editor;
         self.launcher_can_return = false;
-        self.selected = Some(root);
+        self.select_single(root);
         self.error = None;
         self.editing = None;
         self.drag = None;
@@ -684,12 +877,13 @@ impl MappamenteApp {
         #[cfg(not(test))]
         let override_path = None;
 
+        let lang = self.lang;
         let title = sanitize_file_name(&self.map().title);
         let Some(mut path) = override_path.or_else(|| {
             rfd::FileDialog::new()
-                .set_title("Save map")
+                .set_title(Text::DialogSaveTitle.get(lang))
                 .set_file_name(format!("{title}.mappa"))
-                .add_filter("Mappamente map", &["mappa"])
+                .add_filter(Text::FilterMapSingle.get(lang), &["mappa"])
                 .save_file()
         }) else {
             return false;
@@ -698,7 +892,7 @@ impl MappamenteApp {
             path.set_extension("mappa");
         }
         if io::extension(&path).as_deref() != Some("mappa") {
-            self.error = Some("Save the native format with the .mappa extension".to_owned());
+            self.error = Some(Text::ErrorSaveExt.get(lang).to_owned());
             return false;
         }
         self.save_to(path)
@@ -723,7 +917,11 @@ impl MappamenteApp {
                     self.confirm_save_as_overwrite(path, actual);
                 }
                 Err(error) => {
-                    self.error = Some(format!("Could not save {}: {error}", path.display()));
+                    self.error = Some(fill(
+                        self.lang,
+                        Text::ErrorSave,
+                        &[&path.display().to_string(), &error.to_string()],
+                    ));
                 }
             }
         }
@@ -746,15 +944,15 @@ impl MappamenteApp {
     /// already confirmed once via the OS save dialog, but we ask again because
     /// the file may have changed or appeared after that dialog closed.
     fn confirm_save_as_overwrite(&mut self, path: PathBuf, actual: u64) {
+        let lang = self.lang;
         let file = path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("the file");
+            .map(str::to_owned)
+            .unwrap_or_else(|| Text::TheFileLower.get(lang).to_owned());
         let choice = rfd::MessageDialog::new()
-            .set_title("Replace existing file?")
-            .set_description(format!(
-                "{file} already exists. Replace it with the current document?"
-            ))
+            .set_title(Text::DialogReplaceTitle.get(lang))
+            .set_description(fill(lang, Text::DialogReplaceBody, &[&file]))
             .set_level(rfd::MessageLevel::Warning)
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
@@ -769,13 +967,18 @@ impl MappamenteApp {
                 self.on_save_success(path, new_revision);
             }
             Ok(io::json::SaveResult::Conflict { .. }) => {
-                self.error = Some(format!(
-                    "Could not save {}: the file changed before it could be overwritten",
-                    path.display()
+                self.error = Some(fill(
+                    lang,
+                    Text::ErrorSaveChanged,
+                    &[&path.display().to_string()],
                 ));
             }
             Err(error) => {
-                self.error = Some(format!("Could not save {}: {error}", path.display()));
+                self.error = Some(fill(
+                    lang,
+                    Text::ErrorSave,
+                    &[&path.display().to_string(), &error.to_string()],
+                ));
             }
         }
     }
@@ -811,17 +1014,20 @@ impl MappamenteApp {
                     let file = path
                         .file_name()
                         .and_then(|name| name.to_str())
-                        .unwrap_or("The file");
-                    self.error = Some(format!(
-                        "{file} was modified externally. Save manually to resolve the conflict."
-                    ));
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| Text::TheFileCap.get(self.lang).to_owned());
+                    self.error = Some(fill(self.lang, Text::ErrorSaveConflict, &[&file]));
                 }
             }
             Err(error) => {
                 // Autosave runs every frame. Without recording the attempt, a
                 // failing save is retried on every frame until it succeeds.
                 self.last_autosave_time_ms = now_ms();
-                self.error = Some(format!("Could not save {}: {error}", path.display()));
+                self.error = Some(fill(
+                    self.lang,
+                    Text::ErrorSave,
+                    &[&path.display().to_string(), &error.to_string()],
+                ));
             }
         }
     }
@@ -842,17 +1048,26 @@ impl MappamenteApp {
         if let Err(error) = io::recovery::cleanup_recovery(&path) {
             eprintln!("mappamente: could not remove recovery file: {error}");
         }
+        if old_path.is_none() {
+            // The untitled draft has just become a saved document.
+            self.cleanup_draft();
+        }
         let title = self.map().title.clone();
         self.replace_recent_path(old_path.as_deref(), &path, &title);
     }
 
-    fn confirm_discard(&self) -> bool {
+    fn confirm_discard(&mut self) -> bool {
         if !self.editor.is_dirty() {
             return true;
         }
+        #[cfg(test)]
+        if let Some(choice) = self.discard_choice.take() {
+            return choice;
+        }
+        let lang = self.lang;
         rfd::MessageDialog::new()
-            .set_title("Unsaved changes")
-            .set_description("Discard the unsaved changes?")
+            .set_title(Text::DialogUnsavedTitle.get(lang))
+            .set_description(Text::DialogUnsavedBody.get(lang))
             .set_level(rfd::MessageLevel::Warning)
             .set_buttons(rfd::MessageButtons::YesNo)
             .show()
@@ -863,6 +1078,7 @@ impl MappamenteApp {
     /// short delay and enough time has passed since the last autosave.
     fn autosave(&mut self) {
         let Some(path) = self.path.clone() else {
+            self.autosave_draft();
             return;
         };
         if !self.editor.is_dirty() {
@@ -889,6 +1105,63 @@ impl MappamenteApp {
         }
         self.commit_editing();
         self.save_current_path(path, false);
+    }
+
+    /// Writes the untitled draft snapshot after a short idle delay.
+    ///
+    /// An untitled document never becomes clean, so `draft_dirty` limits the
+    /// write to actual changes instead of rewriting the same file every
+    /// interval. Uncommitted inline text is included without committing the
+    /// editor, so a crash while typing is covered too.
+    fn autosave_draft(&mut self) {
+        let Some(config_dir) = self.config.as_ref().map(|dir| dir.path().to_path_buf()) else {
+            return;
+        };
+        if !self.draft_dirty {
+            return;
+        }
+        let now = now_ms();
+        if now.saturating_sub(self.last_edit_time_ms) < AUTOSAVE_DELAY_MS {
+            return;
+        }
+        if now.saturating_sub(self.last_autosave_time_ms) < AUTOSAVE_INTERVAL_MS {
+            return;
+        }
+        // Record the attempt even when the write fails, so a broken config
+        // directory is not retried on every frame.
+        self.last_autosave_time_ms = now;
+        let snapshot = self.recovery_map();
+        match io::draft::write_draft(&config_dir, &snapshot) {
+            Ok(()) => {
+                self.draft_dirty = false;
+                let prefix = Text::ErrorSaveDraft
+                    .get(self.lang)
+                    .split('{')
+                    .next()
+                    .unwrap_or_default();
+                if self
+                    .error
+                    .as_deref()
+                    .is_some_and(|message| message.starts_with(prefix))
+                {
+                    self.error = None;
+                }
+            }
+            Err(error) => {
+                self.error = Some(fill(self.lang, Text::ErrorSaveDraft, &[&error.to_string()]));
+            }
+        }
+    }
+
+    /// Removes any untitled draft file and resets its change flag.
+    fn cleanup_draft(&mut self) {
+        self.draft_dirty = false;
+        let Some(config_dir) = self.config.as_ref().map(|dir| dir.path().to_path_buf()) else {
+            return;
+        };
+        if let Err(error) = io::draft::cleanup_draft(&config_dir) {
+            eprintln!("mappamente: could not remove draft file: {error}");
+        }
     }
 
     /// Writes a recovery snapshot if the document is dirty and enough time has
@@ -937,7 +1210,7 @@ impl MappamenteApp {
             if edit.is_new {
                 return None;
             }
-            text = "Untitled".to_owned();
+            text = Text::UntitledNode.get(self.lang).to_owned();
         }
         let current = self.map().find(&edit.id)?.text.as_str();
         (text != current).then(|| (edit.id.clone(), text))
@@ -1018,7 +1291,7 @@ impl MappamenteApp {
                 FileEvent::Changed(event_path) if same_path(&event_path, &path) => changed = true,
                 FileEvent::Removed(event_path) if same_path(&event_path, &path) => removed = true,
                 FileEvent::Error(message) => {
-                    self.error = Some(format!("File watcher error: {message}"));
+                    self.error = Some(fill(self.lang, Text::WatcherError, &[&message]));
                 }
                 _ => {}
             }
@@ -1067,7 +1340,11 @@ impl MappamenteApp {
                 return;
             }
             Err(error) if markdown => {
-                self.error = Some(format!("Could not check {}: {error}", path.display()));
+                self.error = Some(fill(
+                    self.lang,
+                    Text::ErrorCheck,
+                    &[&path.display().to_string(), &error.to_string()],
+                ));
                 return;
             }
             Err(_) => {
@@ -1117,12 +1394,12 @@ impl MappamenteApp {
         match self.try_reload_from_disk() {
             // No local changes and no competing lock: safe to reload.
             ReloadOutcome::Reloaded => {
-                self.error = Some(format!(
-                    "{} was updated externally and reloaded.",
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("The file")
-                ));
+                let file = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| Text::TheFileCap.get(self.lang).to_owned());
+                self.error = Some(fill(self.lang, Text::StatusReloaded, &[&file]));
             }
             ReloadOutcome::NotReloaded => self.show_conflict_dialog(external_revision),
             // Keep the specific reload error instead of claiming success.
@@ -1131,12 +1408,12 @@ impl MappamenteApp {
     }
 
     fn handle_file_removed(&mut self, path: PathBuf) {
-        self.error = Some(format!(
-            "{} was deleted or renamed externally. Save to keep your changes.",
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("The open file")
-        ));
+        let file = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| Text::TheOpenFile.get(self.lang).to_owned());
+        self.error = Some(fill(self.lang, Text::StatusDeleted, &[&file]));
         self.file_watcher.clear();
         self.base_revision = None;
         self.last_seen_revision = None;
@@ -1154,7 +1431,11 @@ impl MappamenteApp {
                 true
             }
             Err(error) => {
-                self.error = Some(format!("Could not reload {}: {error}", path.display()));
+                self.error = Some(fill(
+                    self.lang,
+                    Text::ErrorReload,
+                    &[&path.display().to_string(), &error.to_string()],
+                ));
                 false
             }
         }
@@ -1179,7 +1460,11 @@ impl MappamenteApp {
             Ok(Some(map)) => map,
             Ok(None) => return ReloadOutcome::NotReloaded,
             Err(error) => {
-                self.error = Some(format!("Could not reload {}: {error}", path.display()));
+                self.error = Some(fill(
+                    self.lang,
+                    Text::ErrorReload,
+                    &[&path.display().to_string(), &error.to_string()],
+                ));
                 return ReloadOutcome::NotReloaded;
             }
         };
@@ -1203,7 +1488,11 @@ impl MappamenteApp {
         self.layout = compute_layout(&map, self.kind);
         self.colors = collect_colors(&map);
         self.branch_of = collect_branches(&map);
-        self.selected = Some(map.root.id.clone());
+        self.noted = collect_noted(&map);
+        self.linked = collect_linked(&map);
+        self.note_edit = None;
+        self.link_edit = None;
+        self.select_single(map.root.id.clone());
         self.editor = Editor::new(map);
         self.editing = None;
         self.drag = None;
@@ -1220,6 +1509,7 @@ impl MappamenteApp {
         self.last_markdown_hash_ms = now_ms();
         self.diverged_revision = None;
         self.autosave_suspended = false;
+        self.refresh_search_matches();
     }
 
     fn ask_conflict(&mut self, file: &str) -> rfd::MessageDialogResult {
@@ -1227,11 +1517,10 @@ impl MappamenteApp {
         if let Some(choice) = self.conflict_choice.take() {
             return choice;
         }
+        let lang = self.lang;
         rfd::MessageDialog::new()
-            .set_title("External changes detected")
-            .set_description(format!(
-                "{file} was modified externally while you had unsaved changes.\n\nYes = Reload the external version (lose local changes)\nNo = Keep your local version\nCancel = Save your version under a new name"
-            ))
+            .set_title(Text::DialogConflictTitle.get(lang))
+            .set_description(fill(lang, Text::DialogConflictBody, &[file]))
             .set_level(rfd::MessageLevel::Warning)
             .set_buttons(rfd::MessageButtons::YesNoCancel)
             .show()
@@ -1244,8 +1533,9 @@ impl MappamenteApp {
         let file = path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("the file");
-        let choice = self.ask_conflict(file);
+            .map(str::to_owned)
+            .unwrap_or_else(|| Text::TheFileLower.get(self.lang).to_owned());
+        let choice = self.ask_conflict(&file);
 
         match choice {
             rfd::MessageDialogResult::Yes => {
@@ -1256,9 +1546,7 @@ impl MappamenteApp {
                 // later saves (including autosave) cannot silently overwrite it.
                 self.diverged_revision = Some(external_modified_at);
                 self.last_seen_revision = Some(external_modified_at);
-                self.error = Some(format!(
-                    "{file} was modified externally. Your local changes are kept; use Save As to preserve them."
-                ));
+                self.error = Some(fill(self.lang, Text::ErrorConflictKept, &[&file]));
             }
             _ => {
                 self.save_as();
@@ -1266,21 +1554,74 @@ impl MappamenteApp {
         }
     }
 
+    /// Asks what to do with an untitled draft found at startup. The draft is
+    /// only offered when the user confirms; declining removes the snapshot.
+    fn handle_draft_recovery(&mut self) {
+        let Some(draft) = self.pending_draft.take() else {
+            return;
+        };
+        let Some(config_dir) = self.config.as_ref().map(|dir| dir.path().to_path_buf()) else {
+            return;
+        };
+        if self.ask_draft(&draft) == rfd::MessageDialogResult::Yes {
+            self.restore_draft(draft);
+            return;
+        }
+        self.draft_dirty = false;
+        if let Err(error) = io::draft::cleanup_draft(&config_dir) {
+            eprintln!("mappamente: could not remove draft file: {error}");
+        }
+        // With no opened file or pending recovery, return to the launcher
+        // instead of leaving the blank placeholder map in the editor.
+        if self.path.is_none() && self.pending_recovery.is_none() {
+            self.screen = Screen::Launcher;
+        }
+    }
+
+    fn ask_draft(&mut self, draft: &MindMap) -> rfd::MessageDialogResult {
+        #[cfg(test)]
+        if let Some(choice) = self.draft_choice.take() {
+            return choice;
+        }
+        let lang = self.lang;
+        let age = recovery_age(lang, now_ms().saturating_sub(draft.modified_at));
+        rfd::MessageDialog::new()
+            .set_title(Text::DialogDraftTitle.get(lang))
+            .set_description(fill(lang, Text::DialogDraftBody, &[&age]))
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+    }
+
+    /// Installs an untitled draft as the dirty current document. The draft
+    /// file stays on disk until the document is saved or explicitly discarded,
+    /// so a second crash before the next snapshot still preserves the work.
+    fn restore_draft(&mut self, map: MindMap) {
+        let saved_at = map.modified_at;
+        let _ = self.replace_document_confirmed(map, false);
+        self.pending_draft = None;
+        self.pending_recovery = None;
+        // The file on disk already matches the restored content.
+        self.draft_dirty = false;
+        let age = recovery_age(self.lang, now_ms().saturating_sub(saved_at));
+        self.error = Some(fill(self.lang, Text::ErrorDraftRestored, &[&age]));
+    }
+
     fn handle_recovery(&mut self) {
         let Some(candidate) = self.pending_recovery.take() else {
             return;
         };
+        let lang = self.lang;
         let file = candidate
             .original_path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("the file");
+            .map(str::to_owned)
+            .unwrap_or_else(|| Text::TheFileLower.get(lang).to_owned());
+        let age = recovery_age(lang, candidate.recovered_at);
         let choice = rfd::MessageDialog::new()
-            .set_title("Recover unsaved changes?")
-            .set_description(format!(
-                "A newer recovery snapshot was found for {file}.\n\nIt was saved {} because Mappamente did not shut down cleanly. Restore it?",
-                recovery_age(candidate.recovered_at)
-            ))
+            .set_title(Text::DialogRecoveryTitle.get(lang))
+            .set_description(fill(lang, Text::DialogRecoveryBody, &[&file, &age]))
             .set_level(rfd::MessageLevel::Warning)
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
@@ -1328,7 +1669,11 @@ impl MappamenteApp {
         self.layout = compute_layout(&map, self.kind);
         self.colors = collect_colors(&map);
         self.branch_of = collect_branches(&map);
-        self.selected = Some(map.root.id.clone());
+        self.noted = collect_noted(&map);
+        self.linked = collect_linked(&map);
+        self.note_edit = None;
+        self.link_edit = None;
+        self.select_single(map.root.id.clone());
         self.editor = Editor::new(map);
         self.cancel_ai_preview();
         self.reset_export_state();
@@ -1341,15 +1686,20 @@ impl MappamenteApp {
         self.node_birth.clear();
         self.nodes_initialized = false;
         self.fit_pending = true;
-        self.error = Some(format!(
-            "Recovered unsaved changes saved {}.",
-            recovery_age(candidate.recovered_at)
-        ));
+        let age = recovery_age(self.lang, candidate.recovered_at);
+        self.error = Some(fill(self.lang, Text::ErrorRecovered, &[&age]));
+        self.refresh_search_matches();
     }
 
     /// Recomputes derived data after a document change and prunes stale ids.
     fn after_change(&mut self) {
         self.last_edit_time_ms = now_ms();
+        self.draft_dirty = true;
+        // Own note/link edits clear the buffers too; the panel reloads them
+        // from the updated document on the next frame, so undo/reload stay in
+        // sync.
+        self.note_edit = None;
+        self.link_edit = None;
         self.kind = self.editor.map().layout;
         let theme = Palette::by_name(&self.editor.map().theme).name.to_owned();
         if theme != self.theme {
@@ -1363,13 +1713,14 @@ impl MappamenteApp {
         let editing = self.editing.as_ref().map(|state| state.id.clone());
         let drag = self.drag.as_ref().map(|state| state.id.clone());
 
-        let (colors, branches, layout, selected_valid, hovered_valid, editing_valid, drag_valid) = {
+        let (colors, branches, noted, linked, layout, hovered_valid, editing_valid, drag_valid) = {
             let map = self.map();
             (
                 collect_colors(map),
                 collect_branches(map),
+                collect_noted(map),
+                collect_linked(map),
                 compute_layout(map, self.kind),
-                selected.as_deref().is_some_and(|id| map.find(id).is_some()),
                 hovered.as_deref().is_some_and(|id| map.find(id).is_some()),
                 editing.as_deref().is_some_and(|id| map.find(id).is_some()),
                 drag.as_deref().is_some_and(|id| map.find(id).is_some()),
@@ -1378,9 +1729,26 @@ impl MappamenteApp {
 
         self.colors = colors;
         self.branch_of = branches;
+        self.noted = noted;
+        self.linked = linked;
         self.layout = layout;
-        if selected.is_some() && !selected_valid {
-            self.selected = None;
+        // Selected ids must stay visible: collapsing or deleting a branch drops
+        // hidden descendants and promotes another selected node if the primary
+        // one disappeared.
+        self.extra_selected
+            .retain(|id| self.layout.get(id).is_some());
+        if selected
+            .as_ref()
+            .is_some_and(|id| self.layout.get(id).is_none())
+        {
+            self.selected = if self.extra_selected.is_empty() {
+                None
+            } else {
+                Some(self.extra_selected.remove(0))
+            };
+        }
+        if let Some(primary) = &self.selected {
+            self.extra_selected.retain(|id| id != primary);
         }
         if hovered.is_some() && !hovered_valid {
             self.hovered = None;
@@ -1391,6 +1759,7 @@ impl MappamenteApp {
         if drag.is_some() && !drag_valid {
             self.drag = None;
         }
+        self.refresh_search_matches();
     }
 
     fn apply<F, T>(&mut self, label: &str, change: F) -> Option<T>
@@ -1467,15 +1836,12 @@ impl MappamenteApp {
         // since the preview was shown. A stale preview is never applied.
         if self.editor.map() != &preview.expected {
             self.ai.stale_preview();
-            self.error = Some(
-                "La mappa è cambiata dopo l'anteprima: conferma rifiutata. Nessuna modifica applicata."
-                    .to_owned(),
-            );
+            self.error = Some(Text::AiMapChangedEdit.get(self.lang).to_owned());
             return;
         }
         // Re-check applicability on the live document before committing.
         if let Err(error) = build_preview(self.editor.map(), &preview.plan) {
-            let message = format!("L'AI ha proposto modifiche non valide: {error}");
+            let message = fill(self.lang, Text::AiInvalidChanges, &[&error.to_string()]);
             self.error = Some(message.clone());
             self.ai.fail(preview.reply.clone(), message);
             return;
@@ -1488,13 +1854,13 @@ impl MappamenteApp {
                 self.error = None;
                 self.drag = None;
                 if let Some(id) = summary.node_ids.first() {
-                    self.selected = Some(id.clone());
+                    self.select_single(id.clone());
                 }
                 self.after_change();
                 self.ai.finish(preview.reply.clone(), summary.applied);
             }
             Err(error) => {
-                let message = format!("L'AI ha proposto modifiche non valide: {error}");
+                let message = fill(self.lang, Text::AiInvalidChanges, &[&error.to_string()]);
                 self.error = Some(message.clone());
                 self.ai.fail(preview.reply.clone(), message);
             }
@@ -1505,10 +1871,7 @@ impl MappamenteApp {
         self.commit_editing();
         if self.editor.map() != &preview.expected {
             self.ai.stale_preview();
-            self.error = Some(
-                "La mappa è cambiata dopo l'anteprima: creazione rifiutata. Nessuna modifica applicata."
-                    .to_owned(),
-            );
+            self.error = Some(Text::AiMapChangedNew.get(self.lang).to_owned());
             return;
         }
 
@@ -1516,8 +1879,7 @@ impl MappamenteApp {
         // work through the normal Save/Save As path; cancellation or failure
         // leaves the current document untouched.
         if !self.save_before_document_change() {
-            let message =
-                "Creazione annullata: salva il documento corrente prima di procedere.".to_owned();
+            let message = Text::AiSaveCancelled.get(self.lang).to_owned();
             self.error = Some(message.clone());
             self.ai.fail(preview.reply.clone(), message);
             return;
@@ -1526,18 +1888,15 @@ impl MappamenteApp {
         // it. Re-check before installing the generated document.
         if self.editor.map() != &preview.expected {
             self.ai.stale_preview();
-            self.error =
-                Some("La mappa è cambiata durante il salvataggio: creazione rifiutata.".to_owned());
+            self.error = Some(Text::AiMapChangedDuringSave.get(self.lang).to_owned());
             return;
         }
 
         let preserve_path = mode == AiMode::ReplaceDocument;
         if let Err(error) = self.replace_document_confirmed(preview.result, preserve_path) {
-            self.ai.fail(
-                preview.reply.clone(),
-                format!("Sostituzione rifiutata: {error}"),
-            );
-            self.error = Some(format!("Sostituzione rifiutata: {error}"));
+            let message = fill(self.lang, Text::AiReplaceRefused, &[&error.to_string()]);
+            self.ai.fail(preview.reply.clone(), message.clone());
+            self.error = Some(message);
             return;
         }
         self.ai.finish_document(preview.reply, mode);
@@ -1551,19 +1910,563 @@ impl MappamenteApp {
 
     #[cfg(windows)]
     fn associate_mappa_files(&mut self) {
+        let lang = self.lang;
         match crate::file_assoc::register_mappa_association() {
             Ok(()) => {
                 rfd::MessageDialog::new()
-                    .set_title("Mappamente")
-                    .set_description(
-                        "Fatto: i file .mappa ora si aprono con Mappamente.\n\nSe Explorer non aggiorna subito l'icona, riavvia Esplora risorse.",
-                    )
+                    .set_title(Text::AssocDoneTitle.get(lang))
+                    .set_description(Text::AssocDoneBody.get(lang))
                     .set_level(rfd::MessageLevel::Info)
                     .show();
             }
             Err(error) => {
-                self.error = Some(format!("Impossibile associare i file .mappa: {error}"));
+                self.error = Some(fill(lang, Text::AssocFailed, &[&error.to_string()]));
             }
+        }
+    }
+
+    fn set_node_note(&mut self, id: &str, note: &str) {
+        let label = format!("Nota nodo {id}");
+        let now = now_ms();
+        self.apply_coalesced(&label, now, NOTE_COALESCE_MS, |map| map.set_note(id, note));
+    }
+
+    fn set_node_link(&mut self, id: &str, link: Option<&str>) -> bool {
+        self.apply("Link nodo", |map| map.set_link(id, link))
+            .is_some()
+    }
+
+    fn open_node_link(&mut self, id: &str) {
+        let Some(link) = self.map().find(id).and_then(|node| node.link.clone()) else {
+            return;
+        };
+        let lower = link.to_ascii_lowercase();
+        let is_url = lower.starts_with("http://") || lower.starts_with("https://");
+        if !is_url && !Path::new(&link).exists() {
+            self.error = Some(fill(self.lang, Text::LinkNotFound, &[&link]));
+            return;
+        }
+        match launch_external(&link) {
+            Ok(()) => self.error = None,
+            Err(error) => {
+                self.error = Some(fill(self.lang, Text::LinkOpenFailed, &[&error.to_string()]));
+            }
+        }
+    }
+
+    fn link_badge_at(&self, position: egui::Pos2, viewport: egui::Rect) -> Option<NodeId> {
+        self.layout.nodes.iter().rev().find_map(|node| {
+            if !self.linked.contains(&node.id) {
+                return None;
+            }
+            let badge = link_badge_rect(self.to_screen_rect(node.rect, viewport));
+            badge
+                .expand(2.0)
+                .contains(position)
+                .then(|| node.id.clone())
+        })
+    }
+
+    fn set_nodes_color(&mut self, ids: &[NodeId], color: Option<&str>) -> bool {
+        if ids.is_empty() {
+            return false;
+        }
+        self.apply("Colore nodo", |map| {
+            for id in ids {
+                map.set_color(id, color)?;
+            }
+            Ok(())
+        })
+        .is_some()
+    }
+
+    fn toggle_node_collapsed(&mut self, id: &str) -> bool {
+        let Some(collapsed) = self.map().find(id).map(|node| node.collapsed) else {
+            return false;
+        };
+        let label = if collapsed {
+            "Espandi ramo"
+        } else {
+            "Piega ramo"
+        };
+        self.apply(label, |map| map.set_collapsed(id, !collapsed))
+            .is_some()
+    }
+
+    /// Inspector for the selected node(s): note, accent color and folded branch.
+    fn node_panel(&mut self, ui: &mut egui::Ui) {
+        let tokens = self.tokens;
+        let lang = self.lang;
+        let selected_ids = self.selected_in_document_order();
+        let multi = selected_ids.len() > 1;
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if multi {
+                    Text::NodePanelTitleMulti.get(lang)
+                } else {
+                    Text::NodePanelTitle.get(lang)
+                })
+                .strong()
+                .size(style::FONT_TITLE)
+                .color(tokens.text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("×")
+                    .on_hover_text(Text::NodePanelClose.get(lang))
+                    .clicked()
+                {
+                    close = true;
+                }
+            });
+        });
+        ui.add_space(style::SPACE_1);
+
+        let primary = self
+            .selected
+            .clone()
+            .filter(|id| selected_ids.contains(id))
+            .or_else(|| selected_ids.first().cloned());
+        let Some(id) = primary else {
+            self.note_edit = None;
+            self.link_edit = None;
+            ui.label(
+                RichText::new(Text::NodePanelEmpty.get(lang))
+                    .size(style::FONT_SMALL)
+                    .color(tokens.text_muted),
+            );
+            if close {
+                self.node_panel_open = false;
+            }
+            return;
+        };
+
+        let (text, note, link, color, collapsed, children, is_root, stored_colors) = {
+            let map = self.map();
+            let node = map.find(&id).expect("selected node was just validated");
+            let stored_colors: Vec<Option<String>> = selected_ids
+                .iter()
+                .filter_map(|selected_id| map.find(selected_id).map(|node| node.color.clone()))
+                .collect();
+            (
+                node.text.clone(),
+                node.note.clone(),
+                node.link.clone(),
+                node.color.clone(),
+                node.collapsed,
+                node.children.len(),
+                id == map.root.id,
+                stored_colors,
+            )
+        };
+        if self.note_edit.as_ref().is_none_or(|edit| edit.id != id) {
+            self.note_edit = Some(NodeNoteEdit {
+                id: id.clone(),
+                buffer: note,
+            });
+        }
+        if self.link_edit.as_ref().is_none_or(|edit| edit.id != id) {
+            self.link_edit = Some(NodeNoteEdit {
+                id: id.clone(),
+                buffer: link.clone().unwrap_or_default(),
+            });
+        }
+        let auto_selected = stored_colors.iter().all(Option::is_none);
+        let link_buffer_present = self
+            .link_edit
+            .as_ref()
+            .is_some_and(|edit| !edit.buffer.trim().is_empty());
+
+        let mut note_changed = false;
+        let mut commit_link = false;
+        let mut open_link = false;
+        let mut clear_link = false;
+        let mut chosen_color: Option<Option<String>> = None;
+        let mut toggle_collapsed = false;
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::default()
+                    .fill(tokens.surface_muted)
+                    .corner_radius(CornerRadius::same(style::RADIUS_CONTROL))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(&text)
+                                .size(style::FONT_BODY)
+                                .color(tokens.text),
+                        );
+                        if is_root {
+                            ui.label(
+                                RichText::new(Text::NodePanelRoot.get(lang))
+                                    .size(style::FONT_SMALL)
+                                    .color(tokens.text_faint),
+                            );
+                        }
+                        if multi {
+                            ui.label(
+                                RichText::new(fill(
+                                    lang,
+                                    Text::NodePanelMore,
+                                    &[&(selected_ids.len() - 1).to_string()],
+                                ))
+                                .size(style::FONT_SMALL)
+                                .color(tokens.text_faint),
+                            );
+                        }
+                    });
+
+                node_panel_heading(ui, &tokens, Text::NodePanelNote.get(lang));
+                if let Some(edit) = self.note_edit.as_mut() {
+                    let response = ui.add(
+                        egui::TextEdit::multiline(&mut edit.buffer)
+                            .desired_width(ui.available_width())
+                            .desired_rows(4)
+                            .hint_text(Text::NodePanelNoteHint.get(lang)),
+                    );
+                    if response.changed() {
+                        note_changed = true;
+                    }
+                }
+                ui.label(
+                    RichText::new(Text::NodePanelNoteHelp.get(lang))
+                        .size(style::FONT_SMALL)
+                        .color(tokens.text_faint),
+                );
+
+                node_panel_heading(ui, &tokens, Text::NodePanelLink.get(lang));
+                if let Some(edit) = self.link_edit.as_mut() {
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut edit.buffer)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(Text::NodePanelLinkHint.get(lang)),
+                    );
+                    let enter =
+                        response.has_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+                    if enter || response.lost_focus() {
+                        commit_link = true;
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            link.is_some() || link_buffer_present,
+                            egui::Button::new(Text::SourcesOpen.get(lang)),
+                        )
+                        .clicked()
+                    {
+                        open_link = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            link.is_some() || link_buffer_present,
+                            egui::Button::new(Text::SourcesRemove.get(lang)),
+                        )
+                        .clicked()
+                    {
+                        clear_link = true;
+                    }
+                });
+                ui.label(
+                    RichText::new(Text::NodePanelLinkHelp.get(lang))
+                        .size(style::FONT_SMALL)
+                        .color(tokens.text_faint),
+                );
+
+                node_panel_heading(ui, &tokens, Text::NodePanelColor.get(lang));
+                if multi {
+                    ui.label(
+                        RichText::new(Text::NodePanelColorMulti.get(lang))
+                            .size(style::FONT_SMALL)
+                            .color(tokens.text_faint),
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(auto_selected, Text::NodePanelAuto.get(lang))
+                        .on_hover_text(Text::NodePanelAutoHint.get(lang))
+                        .clicked()
+                    {
+                        chosen_color = Some(None);
+                    }
+                    for swatch in tokens.branches {
+                        let selected = stored_colors
+                            .iter()
+                            .all(|stored| color_matches(stored.as_deref(), swatch));
+                        if color_swatch(ui, &tokens, swatch, selected) {
+                            chosen_color = Some(Some(rgb_hex(swatch)));
+                        }
+                    }
+                });
+                if !multi && let Some(stored) = &color {
+                    ui.label(
+                        RichText::new(fill(lang, Text::NodePanelCurrentColor, &[stored]))
+                            .size(style::FONT_SMALL)
+                            .color(tokens.text_faint),
+                    );
+                }
+
+                node_panel_heading(ui, &tokens, Text::NodePanelBranch.get(lang));
+                let toggle_label = if collapsed {
+                    Text::NodePanelExpand.get(lang)
+                } else {
+                    Text::NodePanelCollapse.get(lang)
+                };
+                let can_fold = children > 0 || collapsed;
+                if ui
+                    .add_enabled(can_fold, egui::Button::new(toggle_label))
+                    .on_disabled_hover_text(Text::NodePanelNoChildrenHint.get(lang))
+                    .clicked()
+                {
+                    toggle_collapsed = true;
+                }
+                let children_text = match (children, collapsed) {
+                    (0, _) => Text::NodePanelNoChildren.get(lang).to_owned(),
+                    (1, false) => Text::NodePanelChildrenOne.get(lang).to_owned(),
+                    (1, true) => Text::NodePanelChildrenOneHidden.get(lang).to_owned(),
+                    (n, false) => fill(lang, Text::NodePanelChildrenMany, &[&n.to_string()]),
+                    (n, true) => fill(lang, Text::NodePanelChildrenManyHidden, &[&n.to_string()]),
+                };
+                ui.label(
+                    RichText::new(children_text)
+                        .size(style::FONT_SMALL)
+                        .color(tokens.text_muted),
+                );
+            });
+
+        if note_changed {
+            let edited = self
+                .note_edit
+                .as_ref()
+                .map(|edit| edit.buffer.clone())
+                .unwrap_or_default();
+            let current = self
+                .map()
+                .find(&id)
+                .map(|node| node.note.clone())
+                .unwrap_or_default();
+            if edited != current {
+                self.set_node_note(&id, &edited);
+            }
+        }
+        let mut link_ready = true;
+        if commit_link {
+            let edited = self
+                .link_edit
+                .as_ref()
+                .map(|edit| edit.buffer.trim().to_owned())
+                .unwrap_or_default();
+            let current = self
+                .map()
+                .find(&id)
+                .and_then(|node| node.link.clone())
+                .unwrap_or_default();
+            if edited != current {
+                let value = (!edited.is_empty()).then_some(edited.as_str());
+                link_ready = self.set_node_link(&id, value);
+            } else if let Some(edit) = self.link_edit.as_mut() {
+                edit.buffer = edited;
+            }
+        }
+        if clear_link {
+            self.set_node_link(&id, None);
+        }
+        if open_link && link_ready {
+            self.open_node_link(&id);
+        }
+        if let Some(color) = chosen_color {
+            self.set_nodes_color(&selected_ids, color.as_deref());
+        }
+        if toggle_collapsed {
+            self.toggle_node_collapsed(&id);
+        }
+        if close {
+            self.node_panel_open = false;
+        }
+    }
+
+    fn open_search(&mut self) {
+        self.commit_editing();
+        self.search_open = true;
+        self.search_focus = true;
+    }
+
+    fn close_search(&mut self) {
+        self.search_open = false;
+        self.search_focus = false;
+        self.search_query.clear();
+        self.search_matches.clear();
+        self.search_index = 0;
+        self.search_bar_height = 0.0;
+    }
+
+    fn refresh_search_matches(&mut self) {
+        let query = self.search_query.trim().to_lowercase();
+        if query.is_empty() {
+            self.search_matches.clear();
+            self.search_index = 0;
+            return;
+        }
+        self.search_matches = find_matching_nodes(self.map(), &query);
+        if self.search_matches.is_empty() {
+            self.search_index = 0;
+        } else {
+            self.search_index = self.search_index.min(self.search_matches.len() - 1);
+        }
+    }
+
+    fn step_search(&mut self, forward: bool) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let len = self.search_matches.len();
+        self.search_index = if forward {
+            (self.search_index + 1) % len
+        } else {
+            (self.search_index + len - 1) % len
+        };
+        self.focus_search_match();
+    }
+
+    fn focus_search_match(&mut self) {
+        let Some(id) = self.search_matches.get(self.search_index).cloned() else {
+            return;
+        };
+        if self.map().find(&id).is_none() {
+            self.refresh_search_matches();
+            return;
+        }
+        let ancestors = ancestor_ids(self.map(), &id);
+        let needs_expand = ancestors
+            .iter()
+            .any(|ancestor| self.map().find(ancestor).is_some_and(|node| node.collapsed));
+        if needs_expand {
+            self.apply("Espandi per ricerca", |map| {
+                for ancestor in &ancestors {
+                    map.set_collapsed(ancestor, false)?;
+                }
+                Ok(())
+            });
+        }
+        if let Some(node) = self.layout.get(&id) {
+            let center = node.rect.center();
+            self.view_center = mappamente_core::Point::new(center.x, center.y);
+            self.fit_animation = None;
+            self.select_single(id);
+            self.hovered = None;
+        }
+    }
+
+    fn search_bar(&mut self, ui: &mut egui::Ui) {
+        let tokens = self.tokens;
+        let lang = self.lang;
+        let mut query_changed = false;
+        let mut close = false;
+        let mut step_forward = false;
+        let mut step_backward = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(Text::SearchLabel.get(lang))
+                    .strong()
+                    .size(style::FONT_SMALL)
+                    .color(tokens.text_muted),
+            );
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.search_query)
+                    .desired_width(280.0)
+                    .hint_text(Text::SearchHint.get(lang)),
+            );
+            if self.search_focus {
+                response.request_focus();
+                self.search_focus = false;
+            }
+            if response.changed() {
+                query_changed = true;
+            }
+            if response.has_focus() {
+                let (enter, shift, escape) = ui.input(|input| {
+                    (
+                        input.key_pressed(Key::Enter),
+                        input.modifiers.shift,
+                        input.key_pressed(Key::Escape),
+                    )
+                });
+                if escape {
+                    close = true;
+                    response.surrender_focus();
+                } else if enter {
+                    if shift {
+                        step_backward = true;
+                    } else {
+                        step_forward = true;
+                    }
+                    response.request_focus();
+                }
+            }
+            let total = self.search_matches.len();
+            if !self.search_query.trim().is_empty() {
+                let status = if total == 0 {
+                    Text::SearchNoResults.get(lang).to_owned()
+                } else {
+                    fill(
+                        lang,
+                        Text::SearchCount,
+                        &[&(self.search_index + 1).to_string(), &total.to_string()],
+                    )
+                };
+                ui.label(
+                    RichText::new(status)
+                        .size(style::FONT_SMALL)
+                        .color(if total == 0 {
+                            tokens.error
+                        } else {
+                            tokens.text_muted
+                        }),
+                );
+                if ui
+                    .add_enabled(total > 0, egui::Button::new("<"))
+                    .on_hover_text(Text::SearchPrev.get(lang))
+                    .clicked()
+                {
+                    step_backward = true;
+                }
+                if ui
+                    .add_enabled(total > 0, egui::Button::new(">"))
+                    .on_hover_text(Text::SearchNext.get(lang))
+                    .clicked()
+                {
+                    step_forward = true;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("×")
+                    .on_hover_text(Text::SearchClose.get(lang))
+                    .clicked()
+                {
+                    close = true;
+                }
+            });
+        });
+
+        if query_changed {
+            self.search_index = 0;
+            self.refresh_search_matches();
+            if !self.search_matches.is_empty() {
+                self.focus_search_match();
+            }
+        }
+        if step_forward || step_backward {
+            if self.search_matches.len() <= 1 {
+                self.focus_search_match();
+            } else {
+                self.step_search(step_forward);
+            }
+        }
+        if close {
+            self.close_search();
         }
     }
 
@@ -1572,6 +2475,7 @@ impl MappamenteApp {
             return;
         }
         let tokens = self.tokens;
+        let lang = self.lang;
         let sources = self.editor.map().sources.clone();
         let mut open = self.sources_open;
         let mut add_paths: Vec<PathBuf> = Vec::new();
@@ -1579,7 +2483,7 @@ impl MappamenteApp {
         let mut remove: Option<usize> = None;
         let mut open_target: Option<String> = None;
 
-        egui::Window::new("Fonti")
+        egui::Window::new(Text::SourcesWindowTitle.get(lang))
             .id(egui::Id::unique("mappamente_sources"))
             .open(&mut open)
             .resizable(true)
@@ -1595,80 +2499,86 @@ impl MappamenteApp {
             )
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("Fonti della mappa")
+                    RichText::new(Text::SourcesTitle.get(lang))
                         .strong()
                         .size(style::FONT_TITLE)
                         .color(tokens.text),
                 );
                 ui.label(
-                    RichText::new(
-                        "Aggiungi PDF, immagini o link. Restano riferimenti: i file non vengono copiati nel .mappa.",
-                    )
-                    .size(style::FONT_SMALL)
-                    .color(tokens.text_muted),
+                    RichText::new(Text::SourcesSubtitle.get(lang))
+                        .size(style::FONT_SMALL)
+                        .color(tokens.text_muted),
                 );
                 ui.add_space(style::SPACE_2);
 
                 if sources.is_empty() {
                     ui.label(
-                        RichText::new("Nessuna fonte ancora.")
+                        RichText::new(Text::SourcesEmpty.get(lang))
                             .italics()
                             .size(style::FONT_SMALL)
                             .color(tokens.text_faint),
                     );
                 } else {
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        for (index, source) in sources.iter().enumerate() {
-                            egui::Frame::default()
-                                .fill(tokens.surface_muted)
-                                .corner_radius(CornerRadius::same(style::RADIUS_CONTROL))
-                                .inner_margin(egui::Margin::symmetric(8, 6))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(source_kind(source))
-                                                .strong()
-                                                .size(style::FONT_SMALL)
-                                                .color(tokens.accent),
-                                        );
-                                        ui.vertical(|ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for (index, source) in sources.iter().enumerate() {
+                                egui::Frame::default()
+                                    .fill(tokens.surface_muted)
+                                    .corner_radius(CornerRadius::same(style::RADIUS_CONTROL))
+                                    .inner_margin(egui::Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
                                             ui.label(
-                                                RichText::new(&source.title)
-                                                    .size(style::FONT_BUTTON)
-                                                    .color(tokens.text),
-                                            );
-                                            ui.label(
-                                                RichText::new(truncate(&source.location, 58))
+                                                RichText::new(source_kind(source))
+                                                    .strong()
                                                     .size(style::FONT_SMALL)
-                                                    .color(tokens.text_faint),
-                                            )
-                                            .on_hover_text(&source.location);
+                                                    .color(tokens.accent),
+                                            );
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(&source.title)
+                                                        .size(style::FONT_BUTTON)
+                                                        .color(tokens.text),
+                                                );
+                                                ui.label(
+                                                    RichText::new(truncate(&source.location, 58))
+                                                        .size(style::FONT_SMALL)
+                                                        .color(tokens.text_faint),
+                                                )
+                                                .on_hover_text(&source.location);
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button(Text::SourcesRemove.get(lang))
+                                                        .clicked()
+                                                    {
+                                                        remove = Some(index);
+                                                    }
+                                                    if ui
+                                                        .small_button(Text::SourcesOpen.get(lang))
+                                                        .clicked()
+                                                    {
+                                                        open_target = Some(source.location.clone());
+                                                    }
+                                                },
+                                            );
                                         });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.small_button("Rimuovi").clicked() {
-                                                    remove = Some(index);
-                                                }
-                                                if ui.small_button("Apri").clicked() {
-                                                    open_target = Some(source.location.clone());
-                                                }
-                                            },
-                                        );
                                     });
-                                });
-                            ui.add_space(4.0);
-                        }
-                    });
+                                ui.add_space(4.0);
+                            }
+                        });
                 }
 
                 ui.add_space(style::SPACE_2);
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Aggiungi file…").clicked()
+                    if ui.button(Text::SourcesAddFiles.get(lang)).clicked()
                         && let Some(paths) = rfd::FileDialog::new()
                             .add_filter(
-                                "Fonti",
+                                Text::SourcesFilter.get(lang),
                                 &[
                                     "pdf", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif",
                                     "tiff", "txt", "md", "csv", "doc", "docx", "ppt", "pptx",
@@ -1679,7 +2589,7 @@ impl MappamenteApp {
                         add_paths = paths;
                     }
                     ui.label(
-                        RichText::new("PDF, immagini e documenti")
+                        RichText::new(Text::SourcesFilesHint.get(lang))
                             .size(style::FONT_SMALL)
                             .color(tokens.text_faint),
                     );
@@ -1687,7 +2597,7 @@ impl MappamenteApp {
 
                 ui.add_space(style::SPACE_1);
                 ui.label(
-                    RichText::new("Aggiungi URL")
+                    RichText::new(Text::SourcesAddUrl.get(lang))
                         .size(style::FONT_SMALL)
                         .color(tokens.text_muted),
                 );
@@ -1695,14 +2605,14 @@ impl MappamenteApp {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.source_title_input)
                             .desired_width(140.0)
-                            .hint_text("Titolo (opzionale)"),
+                            .hint_text(Text::SourcesTitleHint.get(lang)),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.source_location_input)
                             .desired_width((ui.available_width() - 70.0).max(100.0))
                             .hint_text("https://…"),
                     );
-                    if ui.button("Aggiungi").clicked()
+                    if ui.button(Text::SourcesAdd.get(lang)).clicked()
                         && !self.source_location_input.trim().is_empty()
                     {
                         add_url = Some((
@@ -1746,7 +2656,7 @@ impl MappamenteApp {
             location = format!("https://{location}");
         }
         if !location.starts_with("http://") && !location.starts_with("https://") {
-            self.error = Some(format!("URL non valido: {location}"));
+            self.error = Some(fill(self.lang, Text::SourcesInvalidUrl, &[&location]));
             return;
         }
         self.add_source(title.to_owned(), location);
@@ -1780,12 +2690,18 @@ impl MappamenteApp {
     fn open_source(&mut self, location: &str) {
         let is_url = location.starts_with("http://") || location.starts_with("https://");
         if !is_url && !Path::new(location).exists() {
-            self.error = Some(format!("Fonte non trovata: {location}"));
+            self.error = Some(fill(self.lang, Text::SourcesNotFound, &[location]));
             return;
         }
         match launch_external(location) {
             Ok(()) => self.error = None,
-            Err(error) => self.error = Some(format!("Impossibile aprire la fonte: {error}")),
+            Err(error) => {
+                self.error = Some(fill(
+                    self.lang,
+                    Text::SourcesOpenFailed,
+                    &[&error.to_string()],
+                ));
+            }
         }
     }
 
@@ -1794,7 +2710,7 @@ impl MappamenteApp {
         let Some(text) = self.map().find(&id).map(|node| node.text.clone()) else {
             return;
         };
-        self.selected = Some(id.clone());
+        self.select_single(id.clone());
         self.editing = Some(EditingState {
             id,
             buffer: text,
@@ -1822,11 +2738,15 @@ impl MappamenteApp {
         if edit.is_new && text.is_empty() {
             let parent = self.map().parent_of(&edit.id).map(|node| node.id.clone());
             self.apply("discard empty node", |map| map.remove(&edit.id).map(|_| ()));
-            self.selected = parent;
+            if let Some(parent) = parent {
+                self.select_single(parent);
+            } else {
+                self.clear_selection();
+            }
             return;
         }
         if text.is_empty() {
-            text = "Untitled".to_owned();
+            text = Text::UntitledNode.get(self.lang).to_owned();
         }
         if text == current {
             return;
@@ -1841,7 +2761,11 @@ impl MappamenteApp {
         if edit.is_new {
             let parent = self.map().parent_of(&edit.id).map(|node| node.id.clone());
             self.apply("discard empty node", |map| map.remove(&edit.id).map(|_| ()));
-            self.selected = parent;
+            if let Some(parent) = parent {
+                self.select_single(parent);
+            } else {
+                self.clear_selection();
+            }
         }
     }
 
@@ -1851,7 +2775,7 @@ impl MappamenteApp {
 
     fn add_node_at(&mut self, parent: NodeId, index: usize) {
         if let Some(id) = self.apply("add node", |map| map.add_child_at(&parent, index, "")) {
-            self.selected = Some(id.clone());
+            self.select_single(id.clone());
             self.start_editing(id, true);
         }
     }
@@ -1888,26 +2812,171 @@ impl MappamenteApp {
     }
 
     fn delete_selected(&mut self) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        if id == self.map().root.id {
-            self.error = Some("The root node cannot be deleted".to_owned());
+        let roots = self.selected_roots();
+        if roots.is_empty() {
             return;
         }
-        let parent = self.map().parent_of(&id).map(|node| node.id.clone());
+        if roots.iter().any(|id| id == &self.map().root.id) {
+            self.error = Some(Text::ErrorRootDelete.get(self.lang).to_owned());
+            return;
+        }
+        let parent = self.map().parent_of(&roots[0]).map(|node| node.id.clone());
         if self
-            .apply("delete node", |map| map.remove(&id).map(|_| ()))
+            .apply("delete node", |map| {
+                for id in &roots {
+                    map.remove(id)?;
+                }
+                Ok(())
+            })
             .is_some()
         {
-            self.selected = parent;
+            match parent {
+                Some(parent) if self.map().find(&parent).is_some() => self.select_single(parent),
+                _ => self.clear_selection(),
+            }
+        }
+    }
+
+    fn copy_selected(&mut self) {
+        let roots = self.selected_roots();
+        if roots.is_empty() {
+            return;
+        }
+        let mut copies = Vec::with_capacity(roots.len());
+        for id in roots {
+            let Some(node) = self.map().find(&id) else {
+                continue;
+            };
+            let mut copied = node.clone();
+            clear_subtree_positions(&mut copied);
+            copies.push(copied);
+        }
+        if !copies.is_empty() {
+            self.node_clipboard = Some(copies);
+        }
+    }
+
+    fn cut_selected(&mut self) -> bool {
+        let roots = self.selected_roots();
+        if roots.is_empty() {
+            return false;
+        }
+        if roots.iter().any(|id| id == &self.map().root.id) {
+            self.error = Some(Text::ErrorRootCut.get(self.lang).to_owned());
+            return false;
+        }
+        let mut copies = Vec::with_capacity(roots.len());
+        for id in &roots {
+            let Some(node) = self.map().find(id) else {
+                return false;
+            };
+            let mut copied = node.clone();
+            clear_subtree_positions(&mut copied);
+            copies.push(copied);
+        }
+        let parent = self.map().parent_of(&roots[0]).map(|node| node.id.clone());
+        if self
+            .apply("Taglia nodo", |map| {
+                for id in &roots {
+                    map.remove(id)?;
+                }
+                Ok(())
+            })
+            .is_some()
+        {
+            self.node_clipboard = Some(copies);
+            match parent {
+                Some(parent) if self.map().find(&parent).is_some() => self.select_single(parent),
+                _ => self.clear_selection(),
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn paste_clipboard(&mut self) -> bool {
+        let Some(clipboard) = self.node_clipboard.clone() else {
+            return false;
+        };
+        if clipboard.is_empty() {
+            return false;
+        }
+        let root = self.map().root.id.clone();
+        let parent = self
+            .selected
+            .clone()
+            .filter(|id| self.map().find(id).is_some())
+            .unwrap_or(root);
+        let inserted = self.apply("Incolla nodo", |map| {
+            let mut inserted = Vec::with_capacity(clipboard.len());
+            for mut node in clipboard {
+                clear_subtree_positions(&mut node);
+                inserted.push(map.insert_subtree(&parent, usize::MAX, node)?);
+            }
+            map.set_collapsed(&parent, false)?;
+            Ok(inserted)
+        });
+        if let Some(inserted) = inserted {
+            self.select_many(inserted);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn duplicate_selected(&mut self) -> bool {
+        let roots = self.selected_roots();
+        if roots.is_empty() {
+            return false;
+        }
+        let root_id = self.map().root.id.clone();
+        let mut plans = Vec::with_capacity(roots.len());
+        for id in roots.iter().rev() {
+            let Some(node) = self.map().find(id) else {
+                continue;
+            };
+            let mut copy = node.clone();
+            clear_subtree_positions(&mut copy);
+            let (parent, index) = if id == &root_id {
+                (root_id.clone(), usize::MAX)
+            } else if let Some(parent) = self.map().parent_of(id) {
+                let index = parent
+                    .children
+                    .iter()
+                    .position(|child| &child.id == id)
+                    .map_or(usize::MAX, |position| position + 1);
+                (parent.id.clone(), index)
+            } else {
+                continue;
+            };
+            plans.push((parent, index, copy));
+        }
+        if plans.is_empty() {
+            return false;
+        }
+        let inserted = self.apply("Duplica nodo", |map| {
+            let mut inserted = Vec::with_capacity(plans.len());
+            for (parent, index, copy) in plans {
+                let new_id = map.insert_subtree(&parent, index, copy)?;
+                map.set_collapsed(&parent, false)?;
+                inserted.push(new_id);
+            }
+            Ok(inserted)
+        });
+        if let Some(mut inserted) = inserted {
+            inserted.reverse();
+            self.select_many(inserted);
+            true
+        } else {
+            false
         }
     }
 
     fn navigate(&mut self, key: Key) {
         let root = self.map().root.id.clone();
         let Some(selected) = self.selected.clone() else {
-            self.selected = Some(root);
+            self.select_single(root);
             return;
         };
         let target = match key {
@@ -1940,7 +3009,7 @@ impl MappamenteApp {
             _ => None,
         };
         if let Some(target) = target {
-            self.selected = Some(target);
+            self.select_single(target);
         }
     }
 
@@ -1980,6 +3049,12 @@ impl MappamenteApp {
         if context.input_mut(|input| input.consume_key(command_shift, Key::F)) {
             self.sources_open = !self.sources_open;
         }
+        if context.input_mut(|input| input.consume_key(command_shift, Key::I)) {
+            if !self.node_panel_open {
+                self.commit_editing();
+            }
+            self.node_panel_open = !self.node_panel_open;
+        }
         if context.input_mut(|input| input.consume_key(command_shift, Key::Z)) {
             self.redo();
         } else if context.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Z)) {
@@ -1999,6 +3074,33 @@ impl MappamenteApp {
         if context.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::N)) {
             self.new_map();
         }
+        if context.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::F)) {
+            self.open_search();
+        }
+        if context.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::C)) {
+            self.copy_selected();
+        }
+        if context.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::X)) {
+            self.cut_selected();
+        }
+        if context.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::V)) {
+            self.paste_clipboard();
+        }
+        if context.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::D)) {
+            self.duplicate_selected();
+        }
+        if context.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::A)) {
+            self.select_all();
+        }
+        let shift_only = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        if context.input_mut(|input| input.consume_key(shift_only, Key::F3)) {
+            self.step_search(false);
+        } else if context.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F3)) {
+            self.step_search(true);
+        }
         if context.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F)) {
             self.fit_pending = true;
         }
@@ -2017,7 +3119,11 @@ impl MappamenteApp {
             self.delete_selected();
         }
         if context.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.selected = None;
+            if self.search_open {
+                self.close_search();
+            } else {
+                self.clear_selection();
+            }
         }
         for key in [
             Key::ArrowLeft,
@@ -2039,6 +3145,10 @@ impl MappamenteApp {
         if self.editor.is_dirty() && !self.confirm_discard() {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         } else {
+            if self.path.is_none() {
+                // Closing an untitled document discards its draft.
+                self.cleanup_draft();
+            }
             self.allow_close = true;
         }
     }
@@ -2071,6 +3181,7 @@ impl MappamenteApp {
     /// The editor underneath is left untouched.
     fn launcher(&mut self, ui: &mut egui::Ui) {
         let tokens = self.tokens;
+        let lang = self.lang;
         let mut action = None;
 
         egui::CentralPanel::default()
@@ -2094,27 +3205,25 @@ impl MappamenteApp {
                                             .color(tokens.text),
                                     );
                                     ui.label(
-                                        RichText::new(
-                                            "Crea una mappa o riprendi da dove eri rimasto.",
-                                        )
-                                        .color(tokens.text_muted),
+                                        RichText::new(Text::LauncherSubtitle.get(lang))
+                                            .color(tokens.text_muted),
                                     );
                                     ui.add_space(style::SPACE_5);
 
                                     // Wrapping moves buttons to the next line when
                                     // they no longer fit, so none is cut off.
                                     ui.horizontal_wrapped(|ui| {
-                                        if ui.button("Nuova mappa · Ctrl+N").clicked() {
+                                        if ui.button(Text::NewMap.get(lang)).clicked() {
                                             action = Some(LauncherAction::New);
                                         }
-                                        if ui.button("Apri mappa… · Ctrl+O").clicked() {
+                                        if ui.button(Text::OpenMap.get(lang)).clicked() {
                                             action = Some(LauncherAction::Open);
                                         }
-                                        if ui.button("Guida rapida").clicked() {
+                                        if ui.button(Text::QuickGuide.get(lang)).clicked() {
                                             action = Some(LauncherAction::Guide);
                                         }
                                         if self.launcher_can_return
-                                            && ui.button("Torna all'editor").clicked()
+                                            && ui.button(Text::BackToEditor.get(lang)).clicked()
                                         {
                                             action = Some(LauncherAction::Back);
                                         }
@@ -2127,7 +3236,7 @@ impl MappamenteApp {
                                     }
 
                                     ui.label(
-                                        RichText::new("Recenti")
+                                        RichText::new(Text::Recent.get(lang))
                                             .size(style::FONT_BODY)
                                             .color(tokens.text),
                                     );
@@ -2135,10 +3244,8 @@ impl MappamenteApp {
 
                                     if self.recent.is_empty() {
                                         ui.label(
-                                            RichText::new(
-                                                "Nessuna mappa recente. Aprine una per iniziare.",
-                                            )
-                                            .color(tokens.text_muted),
+                                            RichText::new(Text::NoRecent.get(lang))
+                                                .color(tokens.text_muted),
                                         );
                                     } else {
                                         for index in 0..self.recent.len() {
@@ -2160,6 +3267,7 @@ impl MappamenteApp {
                                                         "{} · {}",
                                                         truncate(&parent, 44),
                                                         format_timestamp(
+                                                            lang,
                                                             now_ms().saturating_sub(entry.opened_at),
                                                         )
                                                     ),
@@ -2209,7 +3317,8 @@ impl MappamenteApp {
                                                                 if ui
                                                                     .button("×")
                                                                     .on_hover_text(
-                                                                        "Rimuovi dai recenti (il file non viene eliminato)",
+                                                                        Text::RemoveRecentHint
+                                                                            .get(lang),
                                                                     )
                                                                     .clicked()
                                                                 {
@@ -2232,7 +3341,7 @@ impl MappamenteApp {
                                                         );
                                                         if !available {
                                                             ui.label(
-                                                                RichText::new("non disponibile")
+                                                                RichText::new(Text::Unavailable.get(lang))
                                                                     .size(style::FONT_SMALL)
                                                                     .color(tokens.warning),
                                                             );
@@ -2269,27 +3378,37 @@ impl MappamenteApp {
         }
     }
 
+    fn set_language(&mut self, pref: &str) {
+        self.prefs.language = match pref {
+            "en" | "it" => pref.to_owned(),
+            _ => "system".to_owned(),
+        };
+        self.lang = self.prefs.lang_or(self.system_lang);
+        self.prefs.save_in(self.config.as_ref());
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let tokens = self.tokens;
+        let lang = self.lang;
         let can_undo = self.editing.is_none() && self.editor.can_undo();
         let can_redo = self.editing.is_none() && self.editor.can_redo();
-        // The toolbar is an overlay anchored over the canvas. When the AI panel
-        // leaves a narrow canvas, wrap its buttons instead of letting it paint
-        // over the panel's header and controls.
+        // The toolbar is an overlay anchored over the canvas. When side panels
+        // leave a narrow canvas, shift it over the remaining area and wrap its
+        // buttons instead of letting it paint over a panel's controls.
         let toolbar_max_width = (ui.available_width() - 24.0).max(220.0);
+        let left_inset = if self.node_panel_open {
+            NODE_PANEL_WIDTH
+        } else {
+            0.0
+        };
+        let right_inset = if self.ai_open { self.ai_width } else { 0.0 };
+        let anchor = egui::vec2(
+            (left_inset - right_inset) * 0.5,
+            12.0 + self.search_bar_height,
+        );
 
         egui::Area::new(egui::Id::unique("mappamente_toolbar"))
-            .anchor(
-                Align2::CENTER_TOP,
-                egui::vec2(
-                    if self.ai_open {
-                        -self.ai_width * 0.5
-                    } else {
-                        0.0
-                    },
-                    12.0,
-                ),
-            )
+            .anchor(Align2::CENTER_TOP, anchor)
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 ui.set_max_width(toolbar_max_width);
@@ -2301,15 +3420,31 @@ impl MappamenteApp {
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            if self.toolbar_button(ui, Icon::New, false, true, "New map · Ctrl+N")
-                            {
+                            if self.toolbar_button(
+                                ui,
+                                Icon::New,
+                                false,
+                                true,
+                                Text::ToolbarNew.get(lang),
+                            ) {
                                 self.new_map();
                             }
-                            if self.toolbar_button(ui, Icon::Open, false, true, "Open map · Ctrl+O")
-                            {
+                            if self.toolbar_button(
+                                ui,
+                                Icon::Open,
+                                false,
+                                true,
+                                Text::ToolbarOpen.get(lang),
+                            ) {
                                 self.pick_file();
                             }
-                            if self.toolbar_button(ui, Icon::Save, false, true, "Save · Ctrl+S") {
+                            if self.toolbar_button(
+                                ui,
+                                Icon::Save,
+                                false,
+                                true,
+                                Text::ToolbarSave.get(lang),
+                            ) {
                                 self.save();
                             }
                             if !self.ai_open
@@ -2318,16 +3453,16 @@ impl MappamenteApp {
                                     Icon::SaveAs,
                                     false,
                                     true,
-                                    "Save as · Ctrl+Shift+S",
+                                    Text::ToolbarSaveAs.get(lang),
                                 )
                             {
                                 self.save_as();
                             }
                             let export_busy = !matches!(self.export_state, ExportState::Idle);
                             let export_tooltip = if export_busy {
-                                "Esportazione in corso…"
+                                Text::ExportBusy.get(lang)
                             } else {
-                                "Esporta SVG, PDF o JPEG"
+                                Text::ExportTooltip.get(lang)
                             };
                             let export = self.toolbar_icon_response(
                                 ui,
@@ -2338,32 +3473,61 @@ impl MappamenteApp {
                             );
                             egui::Popup::menu(&export).show(|ui| {
                                 if ui
-                                    .add_enabled(!export_busy, egui::Button::new("Esporta SVG…"))
+                                    .add_enabled(
+                                        !export_busy,
+                                        egui::Button::new(Text::ExportSvg.get(lang)),
+                                    )
                                     .clicked()
                                 {
                                     self.export_map(ExportFormat::Svg, ui.ctx());
                                     ui.close();
                                 }
                                 if ui
-                                    .add_enabled(!export_busy, egui::Button::new("Esporta PDF…"))
-                                    .on_hover_text("Mappe grandi: più pagine A3 a scala leggibile")
+                                    .add_enabled(
+                                        !export_busy,
+                                        egui::Button::new(Text::ExportPng.get(lang)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.export_map(ExportFormat::Png, ui.ctx());
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !export_busy,
+                                        egui::Button::new(Text::ExportPdf.get(lang)),
+                                    )
+                                    .on_hover_text(Text::ExportPdfHint.get(lang))
                                     .clicked()
                                 {
                                     self.export_map(ExportFormat::Pdf, ui.ctx());
                                     ui.close();
                                 }
                                 if ui
-                                    .add_enabled(!export_busy, egui::Button::new("Esporta JPEG…"))
+                                    .add_enabled(
+                                        !export_busy,
+                                        egui::Button::new(Text::ExportJpeg.get(lang)),
+                                    )
                                     .clicked()
                                 {
                                     self.export_map(ExportFormat::Jpeg, ui.ctx());
                                     ui.close();
                                 }
+                                ui.separator();
+                                if ui.button(Text::CopyImage.get(lang)).clicked() {
+                                    self.copy_map_image(ui.ctx());
+                                    ui.close();
+                                }
                             });
 
                             ui.separator();
-                            if self.toolbar_button(ui, Icon::Undo, false, can_undo, "Undo · Ctrl+Z")
-                            {
+                            if self.toolbar_button(
+                                ui,
+                                Icon::Undo,
+                                false,
+                                can_undo,
+                                Text::ToolbarUndo.get(lang),
+                            ) {
                                 self.undo();
                             }
                             if self.toolbar_button(
@@ -2371,11 +3535,17 @@ impl MappamenteApp {
                                 Icon::Redo,
                                 false,
                                 can_redo,
-                                "Redo · Ctrl+Shift+Z / Ctrl+Y",
+                                Text::ToolbarRedo.get(lang),
                             ) {
                                 self.redo();
                             }
-                            if self.toolbar_button(ui, Icon::Fit, false, true, "Fit map · F") {
+                            if self.toolbar_button(
+                                ui,
+                                Icon::Fit,
+                                false,
+                                true,
+                                Text::ToolbarFit.get(lang),
+                            ) {
                                 self.fit_pending = true;
                             }
 
@@ -2385,7 +3555,7 @@ impl MappamenteApp {
                                 Icon::Ai,
                                 self.ai_open,
                                 true,
-                                "AI assistant · Ctrl+Shift+A",
+                                Text::ToolbarAi.get(lang),
                             ) {
                                 if !self.ai_open {
                                     self.commit_editing();
@@ -2393,24 +3563,45 @@ impl MappamenteApp {
                                 self.ai_open = !self.ai_open;
                             }
                             let source_count = self.editor.map().sources.len();
+                            let sources_tip =
+                                fill(lang, Text::ToolbarSources, &[&source_count.to_string()]);
                             if self.toolbar_button(
                                 ui,
                                 Icon::Sources,
                                 self.sources_open,
                                 true,
-                                &format!("Fonti ({source_count}) · Ctrl+Shift+F"),
+                                &sources_tip,
                             ) {
                                 self.sources_open = !self.sources_open;
+                            }
+                            if self.toolbar_button(
+                                ui,
+                                Icon::Inspector,
+                                self.node_panel_open,
+                                true,
+                                Text::ToolbarNodePanel.get(lang),
+                            ) {
+                                if !self.node_panel_open {
+                                    self.commit_editing();
+                                }
+                                self.node_panel_open = !self.node_panel_open;
                             }
 
                             ui.separator();
                             if !self.ai_open {
-                                let layout_tip =
-                                    format!("Layout: {} · click to cycle", layout_name(self.kind));
+                                let layout_tip = fill(
+                                    lang,
+                                    Text::LayoutTooltip,
+                                    &[layout_name(lang, self.kind)],
+                                );
                                 if self.toolbar_button(ui, Icon::Layout, false, true, &layout_tip) {
                                     self.cycle_layout();
                                 }
-                                let theme_tip = format!("Theme: {} · click to cycle", self.theme);
+                                let theme_tip = fill(
+                                    lang,
+                                    Text::ThemeTooltip,
+                                    &[&theme_label(lang, &self.theme)],
+                                );
                                 if self.toolbar_button(ui, Icon::Theme, false, true, &theme_tip) {
                                     self.cycle_theme();
                                 }
@@ -2419,7 +3610,7 @@ impl MappamenteApp {
                                     Icon::Grid,
                                     self.prefs.grid,
                                     true,
-                                    "Dot grid",
+                                    Text::DotGrid.get(lang),
                                 ) {
                                     self.prefs.grid = !self.prefs.grid;
                                     self.prefs.save_in(self.config.as_ref());
@@ -2429,22 +3620,87 @@ impl MappamenteApp {
                             ui.menu_button(
                                 RichText::new("⋯").size(16.0).color(tokens.text_muted),
                                 |ui| {
-                                    if ui.button("Home — mappe recenti").clicked() {
+                                    if ui.button(Text::MenuHome.get(lang)).clicked() {
                                         self.show_launcher();
                                         ui.close();
                                     }
-                                    if ui.button("Save as…").clicked() {
+                                    if ui.button(Text::MenuSaveAs.get(lang)).clicked() {
                                         self.save_as();
                                         ui.close();
                                     }
                                     #[cfg(windows)]
-                                    if ui.button("Associa file .mappa…").clicked() {
+                                    if ui.button(Text::MenuAssociate.get(lang)).clicked() {
                                         self.associate_mappa_files();
                                         ui.close();
                                     }
                                     ui.separator();
                                     ui.label(
-                                        RichText::new("Layout").size(11.0).color(tokens.text_muted),
+                                        RichText::new(Text::MenuEdit.get(lang))
+                                            .size(11.0)
+                                            .color(tokens.text_muted),
+                                    );
+                                    let selected_id = self
+                                        .selected
+                                        .clone()
+                                        .filter(|id| self.map().find(id).is_some());
+                                    let has_selection = selected_id.is_some();
+                                    let can_cut = selected_id
+                                        .as_deref()
+                                        .is_some_and(|id| id != self.map().root.id);
+                                    let can_paste = self.node_clipboard.is_some();
+                                    if ui
+                                        .add_enabled(
+                                            has_selection,
+                                            egui::Button::new(Text::EditCopy.get(lang)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.copy_selected();
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            can_cut,
+                                            egui::Button::new(Text::EditCut.get(lang)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.cut_selected();
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            can_paste,
+                                            egui::Button::new(Text::EditPaste.get(lang)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.paste_clipboard();
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            has_selection,
+                                            egui::Button::new(Text::EditDuplicate.get(lang)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.duplicate_selected();
+                                        ui.close();
+                                    }
+                                    if ui.button(Text::EditSelectAll.get(lang)).clicked() {
+                                        self.select_all();
+                                        ui.close();
+                                    }
+                                    if ui.button(Text::MenuSearch.get(lang)).clicked() {
+                                        self.open_search();
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new(Text::MenuLayout.get(lang))
+                                            .size(11.0)
+                                            .color(tokens.text_muted),
                                     );
                                     for kind in [
                                         LayoutKind::Tree,
@@ -2453,33 +3709,69 @@ impl MappamenteApp {
                                         LayoutKind::Down,
                                     ] {
                                         if ui
-                                            .selectable_label(self.kind == kind, layout_name(kind))
+                                            .selectable_label(
+                                                self.kind == kind,
+                                                layout_name(lang, kind),
+                                            )
                                             .clicked()
                                         {
                                             self.set_layout(kind);
                                             ui.close();
                                         }
                                     }
-                                    if ui.button("Ripristina posizioni automatiche").clicked() {
+                                    if ui.button(Text::ResetPositions.get(lang)).clicked() {
                                         self.reset_manual_positions();
                                         ui.close();
                                     }
                                     ui.separator();
                                     ui.label(
-                                        RichText::new("Theme").size(11.0).color(tokens.text_muted),
+                                        RichText::new(Text::MenuTheme.get(lang))
+                                            .size(11.0)
+                                            .color(tokens.text_muted),
                                     );
                                     for name in Palette::NAMES {
-                                        if ui.selectable_label(self.theme == name, name).clicked() {
+                                        if ui
+                                            .selectable_label(
+                                                self.theme == name,
+                                                theme_label(lang, name),
+                                            )
+                                            .clicked()
+                                        {
                                             self.set_theme(name);
                                             ui.close();
                                         }
                                     }
                                     ui.separator();
-                                    if ui.checkbox(&mut self.prefs.grid, "Dot grid").changed() {
+                                    ui.label(
+                                        RichText::new(Text::MenuLanguage.get(lang))
+                                            .size(11.0)
+                                            .color(tokens.text_muted),
+                                    );
+                                    for (pref, label) in [
+                                        ("system", Text::LanguageSystem.get(lang)),
+                                        ("it", Lang::It.label()),
+                                        ("en", Lang::En.label()),
+                                    ] {
+                                        if ui
+                                            .selectable_label(self.prefs.language == pref, label)
+                                            .clicked()
+                                        {
+                                            self.set_language(pref);
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .checkbox(&mut self.prefs.grid, Text::DotGrid.get(lang))
+                                        .changed()
+                                    {
                                         self.prefs.save_in(self.config.as_ref());
                                     }
                                     if ui
-                                        .checkbox(&mut self.prefs.animations, "Animations")
+                                        .checkbox(
+                                            &mut self.prefs.animations,
+                                            Text::Animations.get(lang),
+                                        )
                                         .changed()
                                     {
                                         self.applied_style = None;
@@ -2488,7 +3780,7 @@ impl MappamenteApp {
                                 },
                             )
                             .response
-                            .on_hover_text("View options");
+                            .on_hover_text(Text::ViewOptions.get(lang));
                         });
                     });
             });
@@ -2541,21 +3833,34 @@ impl MappamenteApp {
     }
 
     /// Concise success message for a PDF, based on the generated file.
-    fn pdf_export_notice(info: &export::PdfExportInfo) -> String {
+    fn pdf_export_notice(lang: Lang, info: &export::PdfExportInfo) -> String {
         let pages = if info.pages == 1 {
-            "1 pagina".to_owned()
+            Text::PdfPagesOne.get(lang).to_owned()
         } else {
-            format!("{} pagine ({}×{})", info.pages, info.columns, info.rows)
+            fill(
+                lang,
+                Text::PdfPagesMany,
+                &[
+                    &info.pages.to_string(),
+                    &info.columns.to_string(),
+                    &info.rows.to_string(),
+                ],
+            )
         };
         let readability = match info.readability() {
-            export::PdfReadability::Readable => "testo leggibile a stampa",
-            export::PdfReadability::Small => "testo piccolo a stampa",
-            export::PdfReadability::Overview => "anteprima: ingrandisci o usa SVG",
+            export::PdfReadability::Readable => Text::PdfReadable.get(lang),
+            export::PdfReadability::Small => Text::PdfSmall.get(lang),
+            export::PdfReadability::Overview => Text::PdfOverview.get(lang),
         };
-        format!(
-            "PDF esportato: {pages}, scala {:.0}%, testo ~{:.1} pt — {readability}.",
-            info.scale_percent(),
-            info.text_size_pt
+        fill(
+            lang,
+            Text::PdfNotice,
+            &[
+                &pages,
+                &format!("{:.0}", info.scale_percent()),
+                &format!("{:.1}", info.text_size_pt),
+                readability,
+            ],
         )
     }
 
@@ -2566,6 +3871,7 @@ impl MappamenteApp {
             return;
         }
         self.commit_editing();
+        let lang = self.lang;
         let stem = sanitize_file_name(&self.map().title);
         let label = format.label();
         let extension = format.extension();
@@ -2583,16 +3889,53 @@ impl MappamenteApp {
         let job = move || {
             match format {
                 ExportFormat::Svg => export::export_svg(&snapshot, &path).map(|()| None),
+                ExportFormat::Png => export::export_png(&snapshot, &path).map(|()| None),
                 ExportFormat::Pdf => export::export_pdf_with_info(&snapshot, &path)
-                    .map(|info| Some(MappamenteApp::pdf_export_notice(&info))),
+                    .map(|info| Some(MappamenteApp::pdf_export_notice(lang, &info))),
                 ExportFormat::Jpeg => export::export_jpeg(&snapshot, &path).map(|()| None),
             }
             .map_err(|error| format!("{error:#}"))
         };
-        self.export_receiver = Some(spawn_export(label, epoch, context.clone(), job));
+        self.export_receiver = Some(spawn_export(
+            label,
+            epoch,
+            context.clone(),
+            Text::ExportWorkerPanic.get(lang),
+            job,
+        ));
         self.export_state = ExportState::Running { format };
         self.notice = None;
         self.error = None;
+    }
+
+    /// Renders the current map off the clipboard path and copies it as RGBA.
+    fn copy_map_image(&mut self, context: &egui::Context) {
+        self.commit_editing();
+        let lang = self.lang;
+        let snapshot = self.editor.map().clone();
+        let result = export::render_map_rgba(&snapshot).and_then(|(width, height, rgba)| {
+            let mut clipboard = arboard::Clipboard::new()
+                .map_err(|error| anyhow::anyhow!("clipboard unavailable: {error}"))?;
+            clipboard
+                .set_image(arboard::ImageData {
+                    width: width as usize,
+                    height: height as usize,
+                    bytes: std::borrow::Cow::Owned(rgba),
+                })
+                .map_err(|error| anyhow::anyhow!("clipboard error: {error}"))?;
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                self.error = None;
+                self.notice = Some(Text::ImageCopied.get(lang).to_owned());
+            }
+            Err(error) => {
+                self.notice = None;
+                self.error = Some(fill(lang, Text::CopyImageFailed, &[&format!("{error:#}")]));
+            }
+        }
+        context.request_repaint();
     }
 
     /// Applies a finished export on the UI thread only. Called once per frame.
@@ -2613,12 +3956,12 @@ impl MappamenteApp {
                     Ok(detail) => {
                         self.error = None;
                         self.notice = Some(detail.unwrap_or_else(|| {
-                            format!("{} esportato correttamente", outcome.label)
+                            fill(self.lang, Text::ExportSuccess, &[outcome.label])
                         }));
                     }
                     Err(error) => {
                         self.notice = None;
-                        self.error = Some(format!("Esportazione non riuscita: {error}"));
+                        self.error = Some(fill(self.lang, Text::ExportFailed, &[&error]));
                     }
                 }
                 context.request_repaint();
@@ -2628,8 +3971,7 @@ impl MappamenteApp {
                 self.export_receiver = None;
                 self.export_state = ExportState::Idle;
                 self.notice = None;
-                self.error =
-                    Some("Esportazione interrotta: worker terminato senza risultato".to_owned());
+                self.error = Some(Text::ExportInterrupted.get(self.lang).to_owned());
                 context.request_repaint();
             }
         }
@@ -2723,13 +4065,18 @@ impl MappamenteApp {
             .map(str::to_owned)
             .unwrap_or_else(|| self.map().title.clone());
         let file_name = truncate(&file_name, 34);
+        let lang = self.lang;
         let nodes = self.map().node_count();
         let nodes_text = if nodes == 1 {
-            "1 node".to_owned()
+            Text::StatusNodesOne.get(lang).to_owned()
         } else {
-            format!("{nodes} nodes")
+            fill(lang, Text::StatusNodesMany, &[&nodes.to_string()])
         };
-        let state = if dirty { "unsaved" } else { "saved" };
+        let state = if dirty {
+            Text::StatusUnsaved.get(lang)
+        } else {
+            Text::StatusSaved.get(lang)
+        };
         let text = format!(
             "{file_name}   ·   {state}   ·   {:.0}%   ·   {nodes_text}",
             self.zoom * 100.0
@@ -2745,7 +4092,7 @@ impl MappamenteApp {
         // "in progress" state. A completed export keeps a short success notice.
         let message = match &self.export_state {
             ExportState::Running { format, .. } => Some((
-                format!("Esportazione {} in corso…", format.label()),
+                fill(lang, Text::ExportRunning, &[format.label()]),
                 tokens.warning,
             )),
             _ => self
@@ -2884,6 +4231,7 @@ impl MappamenteApp {
             self.paint_grid(&painter, viewport);
             self.paint_edges(&painter, viewport);
             self.paint_nodes(ui.ctx(), &painter, viewport, now);
+            self.paint_drop_indicator(&painter, viewport, pointer);
             self.show_editor(ui, viewport);
             self.paint_status(&painter, viewport);
         });
@@ -2896,12 +4244,23 @@ impl MappamenteApp {
         viewport: egui::Rect,
     ) {
         let pointer = ui.input(|input| input.pointer.interact_pos());
+        let additive = ui.input(|input| input.modifiers.command || input.modifiers.shift);
+
+        if response.clicked_by(egui::PointerButton::Primary)
+            && let Some(position) = pointer
+            && let Some(id) = self.link_badge_at(position, viewport)
+        {
+            self.drag = None;
+            self.select_single(id.clone());
+            self.open_node_link(&id);
+            return;
+        }
 
         if response.double_clicked_by(egui::PointerButton::Primary)
             && let Some(position) = pointer
             && let Some(id) = self.node_at(position, viewport).map(|node| node.id.clone())
         {
-            self.selected = Some(id.clone());
+            self.select_single(id.clone());
             self.start_editing(id, false);
             return;
         }
@@ -2911,14 +4270,34 @@ impl MappamenteApp {
             && let Some(node) = self.node_at(position, viewport)
         {
             let node_id = node.id.clone();
-            let rect = node.rect;
-            let world = self.world_at(position, viewport);
-            self.selected = Some(node_id.clone());
+            let node_rect = node.rect;
+            let start_world = self.world_at(position, viewport);
+            let already_selected = self.is_selected(&node_id);
+            let group = if already_selected {
+                self.selected_roots()
+                    .into_iter()
+                    .filter_map(|id| {
+                        self.layout.get(&id).map(|layout_node| {
+                            (
+                                id,
+                                mappamente_core::Point::new(layout_node.rect.x, layout_node.rect.y),
+                            )
+                        })
+                    })
+                    .collect()
+            } else {
+                vec![(
+                    node_id.clone(),
+                    mappamente_core::Point::new(node_rect.x, node_rect.y),
+                )]
+            };
             self.drag = Some(DragState {
                 id: node_id,
-                grab: mappamente_core::Point::new(world.x - rect.x, world.y - rect.y),
                 start_screen: position,
                 moved: false,
+                start_world,
+                already_selected,
+                group,
             });
         }
 
@@ -2937,44 +4316,51 @@ impl MappamenteApp {
             let world = self.world_at(position, viewport);
             Some((
                 drag.id.clone(),
-                world.x - drag.grab.x,
-                world.y - drag.grab.y,
+                drag.already_selected,
+                drag.group.clone(),
+                world.x - drag.start_world.x,
+                world.y - drag.start_world.y,
             ))
         });
-        if let Some((id, x, y)) = drag_move {
+        if let Some((id, already_selected, group, dx, dy)) = drag_move {
+            if !already_selected {
+                self.select_single(id);
+                if let Some(drag) = self.drag.as_mut() {
+                    drag.already_selected = true;
+                }
+            }
             let now_ms = (ui.input(|input| input.time) * 1000.0) as u64;
             self.apply_coalesced("move node", now_ms, 700, |map| {
-                map.set_pos(&id, Some([x, y]))
+                for (member, origin) in &group {
+                    map.set_pos(member, Some([origin.x + dx, origin.y + dy]))?;
+                }
+                Ok(())
             });
         }
 
         if response.drag_stopped_by(egui::PointerButton::Primary)
             && let Some(drag) = self.drag.take()
+            && drag.moved
         {
-            if drag.moved {
-                let target = pointer
-                    .and_then(|position| self.drop_target_at(position, viewport, &drag.id))
-                    .map(|node| node.id.clone());
-                if let Some(target) = target {
-                    let id = drag.id.clone();
-                    if self
-                        .apply("reparent node", |map| {
-                            map.move_node(&id, &target, usize::MAX)?;
-                            map.set_pos(&id, None)
-                        })
-                        .is_some()
-                    {
-                        self.selected = Some(id);
-                    }
-                }
+            if !drag.already_selected {
+                self.select_single(drag.id.clone());
             }
-            self.selected = Some(drag.id);
+            if let Some(plan) =
+                pointer.and_then(|position| self.drop_plan_at(position, viewport, &drag.id))
+            {
+                self.apply_drop(&drag.id, &plan);
+            }
         }
 
         if response.clicked_by(egui::PointerButton::Primary)
             && let Some(position) = pointer
         {
-            self.selected = self.node_at(position, viewport).map(|node| node.id.clone());
+            match self.node_at(position, viewport).map(|node| node.id.clone()) {
+                Some(id) if additive => self.toggle_selection(id),
+                Some(id) => self.select_single(id),
+                None if !additive => self.clear_selection(),
+                None => {}
+            }
         }
 
         if self.drag.is_none()
@@ -2989,6 +4375,8 @@ impl MappamenteApp {
         if let Some(position) = pointer {
             let cursor = if self.drag.is_some() {
                 egui::CursorIcon::Grabbing
+            } else if self.link_badge_at(position, viewport).is_some() {
+                egui::CursorIcon::PointingHand
             } else if self.node_at(position, viewport).is_some() {
                 egui::CursorIcon::Grab
             } else {
@@ -3021,6 +4409,7 @@ impl MappamenteApp {
         };
         let mut commit = false;
         let mut cancel = false;
+        let mut text_changed = false;
 
         egui::Area::new(egui::Id::unique("node_editor"))
             .order(egui::Order::Foreground)
@@ -3037,8 +4426,11 @@ impl MappamenteApp {
                             egui::TextEdit::singleline(&mut edit.buffer)
                                 .font(FontId::proportional(font_size))
                                 .desired_width(width)
-                                .hint_text("Node text"),
+                                .hint_text(Text::NodeTextHint.get(self.lang)),
                         );
+                        if response.changed() {
+                            text_changed = true;
+                        }
                         if edit.focus {
                             response.request_focus();
                             edit.focus = false;
@@ -3052,6 +4444,12 @@ impl MappamenteApp {
                     });
             });
 
+        if text_changed {
+            // Typing does not commit until Enter/lost focus, but the draft
+            // snapshot should still capture the uncommitted text after a pause.
+            self.draft_dirty = true;
+            self.last_edit_time_ms = now_ms();
+        }
         if cancel {
             self.cancel_editing();
         } else if commit {
@@ -3134,20 +4532,25 @@ impl MappamenteApp {
         now: f64,
     ) {
         let text_size = style::FONT_NODE * self.zoom;
-        let selected_id = self.selected.as_deref();
+        let mut selected_set: HashSet<&str> = HashSet::new();
+        if let Some(id) = self.selected.as_deref() {
+            selected_set.insert(id);
+        }
+        for id in &self.extra_selected {
+            selected_set.insert(id.as_str());
+        }
         let hovered_id = self.hovered.as_deref();
-        let selection = if self.prefs.animations {
-            selected_id.map_or(0.0, |id| {
-                context.animate_bool_with_time(
-                    egui::Id::unique(("node_selection", id)),
-                    true,
-                    style::ANIMATION_TIME,
-                )
-            })
-        } else if selected_id.is_some() {
-            1.0
+        let search_matches: HashSet<&str> = if self.search_open {
+            self.search_matches.iter().map(String::as_str).collect()
         } else {
-            0.0
+            HashSet::new()
+        };
+        let current_match = if self.search_open {
+            self.search_matches
+                .get(self.search_index)
+                .map(String::as_str)
+        } else {
+            None
         };
         let hover = if self.prefs.animations {
             hovered_id.map_or(0.0, |id| {
@@ -3187,7 +4590,20 @@ impl MappamenteApp {
             };
             let radius = (visual_rect.height() * 0.5).clamp(3.0, style::RADIUS_NODE_MAX) as u8;
             let corner = CornerRadius::same(radius);
-            let is_selected = selected_id == Some(node.id.as_str());
+            let is_selected = selected_set.contains(node.id.as_str());
+            let selection = if is_selected {
+                if self.prefs.animations {
+                    context.animate_bool_with_time(
+                        egui::Id::unique(("node_selection", &node.id)),
+                        true,
+                        style::ANIMATION_TIME,
+                    )
+                } else {
+                    1.0
+                }
+            } else {
+                0.0
+            };
             let is_hovered = hovered_id == Some(node.id.as_str());
 
             if is_selected && selection > 0.0 {
@@ -3224,6 +4640,18 @@ impl MappamenteApp {
                     Stroke::new(
                         (1.2 + 0.8 * selection).min(2.0),
                         style::with_alpha(self.tokens.accent, (255.0 * selection) as u8),
+                    ),
+                    StrokeKind::Outside,
+                );
+            }
+            if search_matches.contains(node.id.as_str()) {
+                let current = current_match == Some(node.id.as_str());
+                painter.rect_stroke(
+                    visual_rect.expand(if current { 4.0 } else { 3.0 }),
+                    CornerRadius::same(radius.saturating_add(3)),
+                    Stroke::new(
+                        if current { 2.2 } else { 1.3 },
+                        style::fade(self.tokens.warning, appear),
                     ),
                     StrokeKind::Outside,
                 );
@@ -3269,6 +4697,52 @@ impl MappamenteApp {
                     position,
                     (4.0 * self.zoom).clamp(1.5, 5.0),
                     style::fade(style::mix(base_fill, base_text, 0.75), appear),
+                );
+            }
+            if self.noted.contains(&node.id) {
+                let offset = if node.collapsed { 18.0 } else { 10.0 };
+                let position = self.to_screen(
+                    mappamente_core::Point::new(node.rect.right() - offset, node.rect.center().y),
+                    viewport,
+                );
+                painter.circle_filled(
+                    position,
+                    (2.8 * self.zoom).clamp(1.2, 3.6),
+                    style::fade(style::mix(base_fill, base_text, 0.6), appear),
+                );
+            }
+            if self.linked.contains(&node.id) {
+                let badge = link_badge_rect(screen_rect);
+                let corner = CornerRadius::same(5);
+                painter.rect_filled(badge, corner, style::fade(self.tokens.accent, appear));
+                painter.rect_stroke(
+                    badge,
+                    corner,
+                    Stroke::new(1.0, style::fade(self.tokens.surface, appear)),
+                    StrokeKind::Inside,
+                );
+                let center = badge.center();
+                let stroke = Stroke::new(1.6, style::fade(self.tokens.accent_text, appear));
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x - 4.0, center.y + 4.0),
+                        egui::pos2(center.x + 4.0, center.y - 4.0),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x - 1.0, center.y - 4.0),
+                        egui::pos2(center.x + 4.0, center.y - 4.0),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x + 4.0, center.y - 4.0),
+                        egui::pos2(center.x + 4.0, center.y + 1.0),
+                    ],
+                    stroke,
                 );
             }
         }
@@ -3380,21 +4854,209 @@ impl MappamenteApp {
             .find(|node| self.to_screen_rect(node.rect, viewport).contains(position))
     }
 
-    /// Finds the node under `position`, ignoring the dragged branch.
+    /// Root-most nodes excluded as drop targets for a drag: the whole selected
+    /// group when the dragged node is part of a multi-selection.
+    fn drag_exclusions(&self, dragged: &str) -> Vec<NodeId> {
+        if self.is_selected(dragged) {
+            self.selected_roots()
+        } else {
+            vec![dragged.to_owned()]
+        }
+    }
+
+    /// Computes the drop zone under `position` for a dragged node.
     ///
-    /// While dragging, the moving node follows the pointer and covers the
-    /// intended drop target, so the target must be searched underneath it.
-    fn drop_target_at(
+    /// The top/bottom bands of a node insert the dragged branch before or after
+    /// it as a sibling (left/right bands in the top-down layout); the middle
+    /// band reparents it as a child. The root only accepts children.
+    fn drop_plan_at(
         &self,
         position: egui::Pos2,
         viewport: egui::Rect,
         dragged: &str,
-    ) -> Option<&LayoutNode> {
-        self.layout.nodes.iter().rev().find(|node| {
-            node.id != dragged
-                && !is_descendant(self.map(), dragged, &node.id)
+    ) -> Option<DropPlan> {
+        let excluded = self.drag_exclusions(dragged);
+        let target = self.layout.nodes.iter().rev().find(|node| {
+            !excluded.contains(&node.id)
+                && !excluded
+                    .iter()
+                    .any(|ancestor| is_descendant(self.map(), ancestor, &node.id))
                 && self.to_screen_rect(node.rect, viewport).contains(position)
+        })?;
+        if target.id == self.map().root.id {
+            return Some(DropPlan {
+                target: target.id.clone(),
+                position: DropPosition::Inside,
+            });
+        }
+        let screen_rect = self.to_screen_rect(target.rect, viewport);
+        let fraction = if self.kind == LayoutKind::Down {
+            (position.x - screen_rect.left()) / screen_rect.width().max(1.0)
+        } else {
+            (position.y - screen_rect.top()) / screen_rect.height().max(1.0)
+        };
+        let position = if fraction < 0.28 {
+            DropPosition::Before
+        } else if fraction > 0.72 {
+            DropPosition::After
+        } else {
+            DropPosition::Inside
+        };
+        Some(DropPlan {
+            target: target.id.clone(),
+            position,
         })
+    }
+
+    /// Applies a drop of the dragged node (and its selected siblings) to `plan`.
+    ///
+    /// Sibling drops reorder or reparent the group next to the target; child
+    /// drops append it below the target and expand the target. The whole move
+    /// is one undo step and clears manual positions on the moved branches.
+    fn apply_drop(&mut self, dragged: &str, plan: &DropPlan) -> bool {
+        if self.map().find(&plan.target).is_none() {
+            return false;
+        }
+        let group = if self.is_selected(dragged) {
+            self.selected_roots()
+        } else if self.map().find(dragged).is_some() {
+            vec![dragged.to_owned()]
+        } else {
+            Vec::new()
+        };
+        if group.is_empty()
+            || group
+                .iter()
+                .any(|id| id == &plan.target || is_descendant(self.map(), id, &plan.target))
+        {
+            return false;
+        }
+        match plan.position {
+            DropPosition::Inside => {
+                let target = plan.target.clone();
+                let group_for_move = group.clone();
+                self.apply("Sposta ramo", |map| {
+                    for id in &group_for_move {
+                        map.move_node(id, &target, usize::MAX)?;
+                        map.set_pos(id, None)?;
+                    }
+                    map.set_collapsed(&target, false)?;
+                    Ok(())
+                })
+                .is_some()
+            }
+            DropPosition::Before | DropPosition::After => {
+                let Some(parent) = self.map().parent_of(&plan.target).map(|p| p.id.clone()) else {
+                    return false;
+                };
+                let Some(parent_node) = self.map().find(&parent) else {
+                    return false;
+                };
+                let siblings: Vec<NodeId> = parent_node
+                    .children
+                    .iter()
+                    .filter(|child| !group.contains(&child.id))
+                    .map(|child| child.id.clone())
+                    .collect();
+                let Some(target_pos) = siblings.iter().position(|id| id == &plan.target) else {
+                    return false;
+                };
+                let base = if plan.position == DropPosition::Before {
+                    target_pos
+                } else {
+                    target_pos + 1
+                };
+                let current: Vec<NodeId> = parent_node
+                    .children
+                    .iter()
+                    .map(|child| child.id.clone())
+                    .collect();
+                let mut desired = siblings;
+                for (offset, id) in group.iter().enumerate() {
+                    desired.insert(base + offset, id.clone());
+                }
+                if current == desired {
+                    return false;
+                }
+                let group_for_move = group.clone();
+                self.apply("Riordina fratelli", |map| {
+                    for (offset, id) in group_for_move.iter().enumerate() {
+                        map.move_node(id, &parent, base + offset)?;
+                        map.set_pos(id, None)?;
+                    }
+                    Ok(())
+                })
+                .is_some()
+            }
+        }
+    }
+
+    fn paint_drop_indicator(
+        &self,
+        painter: &egui::Painter,
+        viewport: egui::Rect,
+        pointer: Option<egui::Pos2>,
+    ) {
+        let Some(drag) = &self.drag else {
+            return;
+        };
+        if !drag.moved {
+            return;
+        }
+        let Some(pointer) = pointer else {
+            return;
+        };
+        let Some(plan) = self.drop_plan_at(pointer, viewport, &drag.id) else {
+            return;
+        };
+        let Some(target) = self.layout.get(&plan.target) else {
+            return;
+        };
+        let rect = self.to_screen_rect(target.rect, viewport);
+        let accent = self.tokens.accent;
+        match plan.position {
+            DropPosition::Inside => {
+                let radius = (rect.height() * 0.5).clamp(3.0, style::RADIUS_NODE_MAX) as u8;
+                painter.rect_filled(
+                    rect.expand(4.0),
+                    CornerRadius::same(radius.saturating_add(3)),
+                    self.tokens.halo(),
+                );
+                painter.rect_stroke(
+                    rect.expand(3.0),
+                    CornerRadius::same(radius.saturating_add(2)),
+                    Stroke::new(2.4, accent),
+                    StrokeKind::Outside,
+                );
+            }
+            DropPosition::Before | DropPosition::After => {
+                let before = plan.position == DropPosition::Before;
+                let thickness = 3.5;
+                let gap = 6.0;
+                let line = if self.kind == LayoutKind::Down {
+                    let x = if before {
+                        rect.left() - gap
+                    } else {
+                        rect.right() + gap
+                    };
+                    egui::Rect::from_min_size(
+                        egui::pos2(x - thickness * 0.5, rect.top()),
+                        egui::vec2(thickness, rect.height()),
+                    )
+                } else {
+                    let y = if before {
+                        rect.top() - gap
+                    } else {
+                        rect.bottom() + gap
+                    };
+                    egui::Rect::from_min_size(
+                        egui::pos2(rect.left(), y - thickness * 0.5),
+                        egui::vec2(rect.width(), thickness),
+                    )
+                };
+                painter.rect_filled(line, CornerRadius::same(2), accent);
+            }
+        }
     }
 }
 
@@ -3412,6 +5074,7 @@ impl eframe::App for MappamenteApp {
         // Recovery is deferred until the editor is visible, so a pending
         // candidate is not lost while the launcher is on screen.
         if self.screen == Screen::Editor {
+            self.handle_draft_recovery();
             self.handle_recovery();
         }
         self.handle_close(ui.ctx());
@@ -3444,6 +5107,22 @@ impl eframe::App for MappamenteApp {
             return;
         }
 
+        if self.search_open {
+            let tokens = self.tokens;
+            let response = egui::Panel::top("mappamente_search")
+                .resizable(false)
+                .frame(
+                    egui::Frame::default()
+                        .fill(tokens.bg)
+                        .stroke(Stroke::new(1.0, tokens.border))
+                        .inner_margin(egui::Margin::symmetric(14, 8)),
+                )
+                .show(ui, |ui| self.search_bar(ui));
+            self.search_bar_height = response.response.rect.height();
+        } else {
+            self.search_bar_height = 0.0;
+        }
+
         if self.ai_open {
             let tokens = self.tokens;
             let response = {
@@ -3459,12 +5138,27 @@ impl eframe::App for MappamenteApp {
                             .stroke(Stroke::new(1.0, tokens.border))
                             .inner_margin(egui::Margin::symmetric(14, 12)),
                     )
-                    .show(ui, |ui| self.ai.ui(ui, map, &tokens))
+                    .show(ui, |ui| self.ai.ui(ui, map, &tokens, self.lang))
             };
             self.ai_width = response.response.rect.width();
             if let Some(action) = response.inner {
                 self.handle_ai_action(action);
             }
+        }
+        if self.node_panel_open {
+            let tokens = self.tokens;
+            egui::Panel::left("mappamente_node")
+                .resizable(false)
+                .default_size(NODE_PANEL_WIDTH)
+                .min_size(NODE_PANEL_WIDTH)
+                .max_size(NODE_PANEL_WIDTH)
+                .frame(
+                    egui::Frame::default()
+                        .fill(tokens.bg)
+                        .stroke(Stroke::new(1.0, tokens.border))
+                        .inner_margin(egui::Margin::symmetric(14, 12)),
+                )
+                .show(ui, |ui| self.node_panel(ui));
         }
         self.toolbar(ui);
         self.canvas(ui);
@@ -3491,6 +5185,130 @@ fn window_title(screen: Screen, label: &str, dirty: bool) -> String {
         Screen::Launcher => format!("{APP_NAME}{marker}"),
         Screen::Editor => format!("{APP_NAME} — {label}{marker}"),
     }
+}
+
+fn node_panel_heading(ui: &mut egui::Ui, tokens: &Tokens, title: &str) {
+    ui.add_space(style::SPACE_4);
+    ui.label(
+        RichText::new(title)
+            .strong()
+            .size(style::FONT_SMALL)
+            .color(tokens.text_muted),
+    );
+    ui.add_space(style::SPACE_1);
+}
+
+/// Paints one clickable color swatch and returns whether it was clicked.
+fn color_swatch(ui: &mut egui::Ui, tokens: &Tokens, color: Color32, selected: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if response.hovered() {
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(style::RADIUS_CONTROL),
+                tokens.accent_soft,
+            );
+        }
+        painter.rect_filled(
+            rect.shrink(4.0),
+            CornerRadius::same(style::RADIUS_CONTROL),
+            color,
+        );
+        if selected {
+            painter.rect_stroke(
+                rect.shrink(1.0),
+                CornerRadius::same(style::RADIUS_CONTROL),
+                Stroke::new(1.5, tokens.text),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text(rgb_hex(color)).clicked()
+}
+
+/// Hex string stored in `.mappa` for an RGB swatch (no alpha).
+fn rgb_hex(color: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
+}
+
+/// Whether a stored node color matches a swatch, ignoring case and alpha.
+fn color_matches(stored: Option<&str>, swatch: Color32) -> bool {
+    stored
+        .and_then(parse_hex)
+        .is_some_and(|[r, g, b, _]| r == swatch.r() && g == swatch.g() && b == swatch.b())
+}
+
+/// Clears manual positions in a copied subtree so pasted/duplicated copies are
+/// placed by the layout next to their new parent instead of overlapping the
+/// original.
+fn clear_subtree_positions(root: &mut Node) {
+    let mut stack: Vec<&mut Node> = vec![root];
+    while let Some(node) = stack.pop() {
+        node.pos = None;
+        stack.extend(node.children.iter_mut());
+    }
+}
+
+/// Nodes whose label or note contains `query_lower`, in document order.
+fn find_matching_nodes(map: &MindMap, query_lower: &str) -> Vec<NodeId> {
+    let mut matches = Vec::new();
+    let mut stack = vec![&map.root];
+    while let Some(node) = stack.pop() {
+        if node.text.to_lowercase().contains(query_lower)
+            || node.note.to_lowercase().contains(query_lower)
+        {
+            matches.push(node.id.clone());
+        }
+        stack.extend(node.children.iter().rev());
+    }
+    matches
+}
+
+/// Ancestors of `id`, from its parent up to the root.
+fn ancestor_ids(map: &MindMap, id: &str) -> Vec<NodeId> {
+    let mut ancestors = Vec::new();
+    let mut current = id.to_owned();
+    while let Some(parent) = map.parent_of(&current) {
+        ancestors.push(parent.id.clone());
+        current = parent.id.clone();
+    }
+    ancestors
+}
+
+fn collect_noted(map: &MindMap) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut stack = vec![&map.root];
+    while let Some(node) = stack.pop() {
+        if !node.note.trim().is_empty() {
+            out.insert(node.id.clone());
+        }
+        stack.extend(node.children.iter());
+    }
+    out
+}
+
+fn collect_linked(map: &MindMap) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut stack = vec![&map.root];
+    while let Some(node) = stack.pop() {
+        if node.link.is_some() {
+            out.insert(node.id.clone());
+        }
+        stack.extend(node.children.iter());
+    }
+    out
+}
+
+/// Screen-space badge anchored to a node's top-right corner.
+fn link_badge_rect(screen_rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_center_size(
+        egui::pos2(screen_rect.right(), screen_rect.top()),
+        egui::vec2(18.0, 18.0),
+    )
 }
 
 fn collect_colors(map: &MindMap) -> HashMap<String, Color32> {
@@ -3531,12 +5349,22 @@ fn is_descendant(map: &MindMap, ancestor: &str, candidate: &str) -> bool {
         .is_some_and(|node| contains(node, candidate))
 }
 
-fn layout_name(kind: LayoutKind) -> &'static str {
+fn layout_name(lang: Lang, kind: LayoutKind) -> &'static str {
     match kind {
-        LayoutKind::Tree => "Tree",
-        LayoutKind::Radial => "Radial",
-        LayoutKind::Logical => "Logical",
-        LayoutKind::Down => "Top-down",
+        LayoutKind::Tree => Text::LayoutTree.get(lang),
+        LayoutKind::Radial => Text::LayoutRadial.get(lang),
+        LayoutKind::Logical => Text::LayoutLogical.get(lang),
+        LayoutKind::Down => Text::LayoutDown.get(lang),
+    }
+}
+
+fn theme_label(lang: Lang, name: &str) -> String {
+    match name {
+        "light" => Text::ThemeLight.get(lang).to_owned(),
+        "dark" => Text::ThemeDark.get(lang).to_owned(),
+        "paper" => Text::ThemePaper.get(lang).to_owned(),
+        "ocean" => Text::ThemeOcean.get(lang).to_owned(),
+        other => other.to_owned(),
     }
 }
 
@@ -3686,67 +5514,76 @@ fn try_saved_modified_at(path: &std::path::Path) -> anyhow::Result<Option<u64>> 
 
 /// Human-readable age of a recovery snapshot. `recovered_at` is an absolute
 /// Unix timestamp, while `format_timestamp` expects an elapsed duration.
-fn recovery_age(recovered_at: u64) -> String {
-    format_timestamp(now_ms().saturating_sub(recovered_at))
+fn recovery_age(lang: Lang, recovered_at: u64) -> String {
+    format_timestamp(lang, now_ms().saturating_sub(recovered_at))
 }
 
-fn format_timestamp(ms: u64) -> String {
+fn format_timestamp(lang: Lang, ms: u64) -> String {
     let seconds = ms / 1000;
     let minutes = seconds / 60;
     let hours = minutes / 60;
     let days = hours / 24;
     if days > 0 {
-        format!("{days} day{} ago", if days == 1 { "" } else { "s" })
+        if days == 1 {
+            Text::AgeDaysOne.get(lang).to_owned()
+        } else {
+            fill(lang, Text::AgeDaysMany, &[&days.to_string()])
+        }
     } else if hours > 0 {
-        format!("{hours} hour{} ago", if hours == 1 { "" } else { "s" })
+        if hours == 1 {
+            Text::AgeHoursOne.get(lang).to_owned()
+        } else {
+            fill(lang, Text::AgeHoursMany, &[&hours.to_string()])
+        }
     } else if minutes > 0 {
-        format!(
-            "{minutes} minute{} ago",
-            if minutes == 1 { "" } else { "s" }
-        )
+        if minutes == 1 {
+            Text::AgeMinutesOne.get(lang).to_owned()
+        } else {
+            fill(lang, Text::AgeMinutesMany, &[&minutes.to_string()])
+        }
     } else {
-        "just now".to_owned()
+        Text::AgeJustNow.get(lang).to_owned()
     }
 }
 
 /// A neutral placeholder behind the launcher and after a failed explicit open.
-/// The tutorial map is only created by the launcher's "Guida rapida" action.
-fn blank_map(theme: &str) -> MindMap {
-    let mut map = MindMap::new("Untitled map", "Central idea");
+/// The tutorial map is only created by the launcher's "Quick guide" action.
+fn blank_map(theme: &str, lang: Lang) -> MindMap {
+    let mut map = MindMap::new(Text::UntitledMap.get(lang), Text::CentralIdea.get(lang));
     map.theme = theme.to_owned();
     map
 }
 
-fn welcome_map(theme: &str) -> MindMap {
-    let mut map = MindMap::new("Welcome to Mappamente", "Mappamente");
+fn welcome_map(theme: &str, lang: Lang) -> MindMap {
+    let mut map = MindMap::new(Text::GuideTitle.get(lang), Text::GuideRoot.get(lang));
     map.theme = theme.to_owned();
     map.layout = LayoutKind::Tree;
 
     let root = map.root.id.clone();
-    let create = add(&mut map, &root, "Create");
-    add(&mut map, &create, "Tab: add a child");
-    add(&mut map, &create, "Enter: add a sibling");
-    add(&mut map, &create, "Double-click: edit text");
+    let create = add(&mut map, &root, Text::GuideCreate.get(lang));
+    add(&mut map, &create, Text::GuideCreateChild.get(lang));
+    add(&mut map, &create, Text::GuideCreateSibling.get(lang));
+    add(&mut map, &create, Text::GuideCreateEdit.get(lang));
 
-    let navigate = add(&mut map, &root, "Navigate");
-    add(&mut map, &navigate, "Drag the canvas to pan");
-    add(&mut map, &navigate, "Scroll to zoom");
-    add(&mut map, &navigate, "Fit to frame everything");
+    let navigate = add(&mut map, &root, Text::GuideNavigate.get(lang));
+    add(&mut map, &navigate, Text::GuideNavigatePan.get(lang));
+    add(&mut map, &navigate, Text::GuideNavigateZoom.get(lang));
+    add(&mut map, &navigate, Text::GuideNavigateFit.get(lang));
 
-    let organize = add(&mut map, &root, "Organize");
-    add(&mut map, &organize, "Drag a node to move it");
-    add(&mut map, &organize, "Drop it on another to reparent");
-    add(&mut map, &organize, "Delete removes a branch");
+    let organize = add(&mut map, &root, Text::GuideOrganize.get(lang));
+    add(&mut map, &organize, Text::GuideOrganizeMove.get(lang));
+    add(&mut map, &organize, Text::GuideOrganizeReparent.get(lang));
+    add(&mut map, &organize, Text::GuideOrganizeDelete.get(lang));
 
-    let files = add(&mut map, &root, "Files");
-    add(&mut map, &files, "Native .mappa JSON");
-    add(&mut map, &files, "Atomic saves");
-    add(&mut map, &files, "Markdown import");
+    let files = add(&mut map, &root, Text::GuideFiles.get(lang));
+    add(&mut map, &files, Text::GuideFilesNative.get(lang));
+    add(&mut map, &files, Text::GuideFilesAtomic.get(lang));
+    add(&mut map, &files, Text::GuideFilesMarkdown.get(lang));
 
-    let next = add(&mut map, &root, "Next");
-    add(&mut map, &next, "MCP server");
-    add(&mut map, &next, "AI panel");
-    add(&mut map, &next, "More layouts");
+    let next = add(&mut map, &root, Text::GuideNext.get(lang));
+    add(&mut map, &next, Text::GuideNextMcp.get(lang));
+    add(&mut map, &next, Text::GuideNextAi.get(lang));
+    add(&mut map, &next, Text::GuideNextLayouts.get(lang));
 
     map
 }
@@ -3933,6 +5770,780 @@ mod tests {
         assert_eq!(
             colors.get(&child),
             Some(&Color32::from_rgb(0x11, 0x22, 0x33))
+        );
+    }
+
+    #[test]
+    fn noted_nodes_are_collected_and_ignore_blank_notes() {
+        let mut map = MindMap::new("Test", "Root");
+        let root = map.root.id.clone();
+        let noted = map.add_child(&root, "Noted").unwrap();
+        let blank = map.add_child(&root, "Blank").unwrap();
+        let spaces = map.add_child(&root, "Spaces").unwrap();
+        map.set_note(&noted, "A useful note").unwrap();
+        map.set_note(&spaces, "   \n  ").unwrap();
+        let set = collect_noted(&map);
+        assert!(set.contains(&noted));
+        assert!(!set.contains(&root));
+        assert!(!set.contains(&blank));
+        assert!(!set.contains(&spaces));
+    }
+
+    #[test]
+    fn color_helpers_match_case_and_alpha() {
+        let accent = Color32::from_rgb(0x2f, 0x6f, 0xed);
+        assert_eq!(rgb_hex(accent), "#2f6fed");
+        assert!(color_matches(Some("#2F6FED"), accent));
+        assert!(color_matches(Some("#2f6fedcc"), accent));
+        assert!(!color_matches(Some("#000000"), accent));
+        assert!(!color_matches(None, accent));
+        assert!(!color_matches(Some("red"), accent));
+    }
+
+    #[test]
+    fn node_panel_note_edits_update_the_map_and_coalesce() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        app.set_node_note(&root, "First line");
+        app.set_node_note(&root, "First line\nSecond line");
+        assert_eq!(
+            app.map().find(&root).unwrap().note,
+            "First line\nSecond line"
+        );
+        assert!(app.noted.contains(&root));
+        assert!(app.note_edit.is_none());
+
+        // Consecutive edits of the same node coalesce into one undo step.
+        app.undo();
+        assert_eq!(app.map().find(&root).unwrap().note, "");
+        assert!(!app.noted.contains(&root));
+        app.redo();
+        assert_eq!(
+            app.map().find(&root).unwrap().note,
+            "First line\nSecond line"
+        );
+        assert!(app.noted.contains(&root));
+    }
+
+    #[test]
+    fn node_panel_color_can_be_set_reset_and_rejects_invalid_values() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let ids = [root.clone()];
+        assert!(app.set_nodes_color(&ids, Some("#ff8800")));
+        assert_eq!(
+            app.map().find(&root).unwrap().color.as_deref(),
+            Some("#ff8800")
+        );
+        assert_eq!(
+            app.colors.get(&root),
+            Some(&Color32::from_rgb(0xff, 0x88, 0x00))
+        );
+
+        assert!(!app.set_nodes_color(&ids, Some("orange")));
+        assert!(app.error.is_some());
+        assert_eq!(
+            app.map().find(&root).unwrap().color.as_deref(),
+            Some("#ff8800")
+        );
+
+        assert!(app.set_nodes_color(&ids, None));
+        assert_eq!(app.map().find(&root).unwrap().color, None);
+        assert!(!app.colors.contains_key(&root));
+        app.undo();
+        assert_eq!(
+            app.map().find(&root).unwrap().color.as_deref(),
+            Some("#ff8800")
+        );
+    }
+
+    #[test]
+    fn node_panel_collapse_toggles_visibility_and_expands_back() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let child = app
+            .apply("add branch", |map| map.add_child(&root, "Branch"))
+            .expect("add child");
+        let grandchild = app
+            .apply("add leaf", |map| map.add_child(&child, "Leaf"))
+            .expect("add grandchild");
+        assert_eq!(app.layout.len(), 3);
+
+        assert!(app.toggle_node_collapsed(&child));
+        assert!(app.map().find(&child).unwrap().collapsed);
+        assert!(app.layout.get(&child).is_some());
+        assert!(app.layout.get(&grandchild).is_none());
+        assert_eq!(app.layout.len(), 2);
+
+        assert!(app.toggle_node_collapsed(&child));
+        assert!(!app.map().find(&child).unwrap().collapsed);
+        assert!(app.layout.get(&grandchild).is_some());
+        assert_eq!(app.layout.len(), 3);
+
+        assert!(!app.toggle_node_collapsed("n_missing"));
+    }
+
+    #[test]
+    fn node_panel_renders_with_and_without_a_selected_node() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        app.apply("note", |map| map.set_note(&root, "Existing note"));
+        app.apply("color", |map| map.set_color(&root, Some("#2f6fed")));
+        app.apply("link", |map| {
+            map.set_link(&root, Some("https://example.com"))
+        });
+        app.node_panel_open = true;
+        let context = egui::Context::default();
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 600.0),
+            )),
+            max_texture_side: Some(8192),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut output = context.run_ui(raw(), |ui| {
+                egui::Panel::left("test_node_panel")
+                    .resizable(false)
+                    .default_size(NODE_PANEL_WIDTH)
+                    .min_size(NODE_PANEL_WIDTH)
+                    .max_size(NODE_PANEL_WIDTH)
+                    .show(ui, |ui| app.node_panel(ui));
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(
+            app.note_edit.as_ref().map(|edit| edit.buffer.as_str()),
+            Some("Existing note")
+        );
+        assert_eq!(
+            app.link_edit.as_ref().map(|edit| edit.buffer.as_str()),
+            Some("https://example.com")
+        );
+
+        let child = app
+            .apply("child", |map| map.add_child(&root, "Child"))
+            .unwrap();
+        app.select_many(vec![root.clone(), child]);
+        let mut output = context.run_ui(raw(), |ui| {
+            egui::Panel::left("test_node_panel").show(ui, |ui| app.node_panel(ui));
+        });
+        output.textures_delta.clear();
+        assert_eq!(app.selected_in_document_order().len(), 2);
+
+        app.clear_selection();
+        let mut output = context.run_ui(raw(), |ui| {
+            egui::Panel::left("test_node_panel").show(ui, |ui| app.node_panel(ui));
+        });
+        output.textures_delta.clear();
+        assert!(app.note_edit.is_none());
+    }
+
+    #[test]
+    fn copy_paste_duplicates_a_subtree_with_fresh_ids_and_no_positions() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let branch = app
+            .apply("branch", |map| map.add_child(&root, "Branch"))
+            .unwrap();
+        let leaf = app
+            .apply("leaf", |map| map.add_child(&branch, "Leaf"))
+            .unwrap();
+        app.apply("style", |map| {
+            map.set_note(&branch, "Branch note")?;
+            map.set_color(&branch, Some("#ff8800"))?;
+            map.set_note(&leaf, "Leaf note")?;
+            map.set_pos(&branch, Some([120.0, 80.0]))?;
+            map.set_pos(&leaf, Some([240.0, 80.0]))?;
+            map.set_collapsed(&branch, true)?;
+            Ok(())
+        });
+        app.selected = Some(branch.clone());
+        app.copy_selected();
+        assert!(app.node_clipboard.is_some());
+
+        app.apply("collapse root", |map| map.set_collapsed(&root, true))
+            .unwrap();
+        app.selected = Some(root.clone());
+        assert!(app.paste_clipboard());
+        let pasted_id = app
+            .selected
+            .clone()
+            .expect("pasted node should be selected");
+        assert_ne!(pasted_id, branch);
+        let pasted = app.map().find(&pasted_id).unwrap();
+        assert_eq!(pasted.text, "Branch");
+        assert_eq!(pasted.note, "Branch note");
+        assert_eq!(pasted.color.as_deref(), Some("#ff8800"));
+        assert!(pasted.collapsed);
+        assert_eq!(pasted.pos, None);
+        assert_eq!(pasted.children.len(), 1);
+        let pasted_leaf = &pasted.children[0];
+        assert_ne!(pasted_leaf.id, leaf);
+        assert_eq!(pasted_leaf.text, "Leaf");
+        assert_eq!(pasted_leaf.note, "Leaf note");
+        assert_eq!(pasted_leaf.pos, None);
+        assert!(!app.map().find(&root).unwrap().collapsed);
+        assert_eq!(app.map().node_count(), 5);
+
+        app.undo();
+        assert_eq!(app.map().node_count(), 3);
+        assert!(app.map().find(&root).unwrap().collapsed);
+    }
+
+    #[test]
+    fn cut_and_paste_moves_a_branch_and_protects_the_root() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let a = app.apply("a", |map| map.add_child(&root, "A")).unwrap();
+        let a1 = app.apply("a1", |map| map.add_child(&a, "A1")).unwrap();
+        let b = app.apply("b", |map| map.add_child(&root, "B")).unwrap();
+
+        app.selected = Some(a.clone());
+        assert!(app.cut_selected());
+        assert!(app.map().find(&a).is_none());
+        assert_eq!(app.map().node_count(), 2);
+        assert_eq!(app.selected.as_deref(), Some(root.as_str()));
+
+        assert!(app.paste_clipboard());
+        let pasted_id = app.selected.clone().unwrap();
+        assert_ne!(pasted_id, a);
+        assert_ne!(pasted_id, b);
+        assert_eq!(app.map().node_count(), 4);
+        assert_eq!(app.map().find(&pasted_id).unwrap().text, "A");
+        assert_eq!(app.map().find(&pasted_id).unwrap().children[0].text, "A1");
+        assert!(app.map().find(&a1).is_none());
+
+        app.selected = Some(root.clone());
+        assert!(!app.cut_selected());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("cannot be cut"))
+        );
+        assert!(app.map().find(&root).is_some());
+
+        app.node_clipboard = None;
+        assert!(!app.paste_clipboard());
+    }
+
+    #[test]
+    fn duplicate_inserts_a_copy_as_next_sibling_and_root_duplicates_as_child() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let a = app.apply("a", |map| map.add_child(&root, "A")).unwrap();
+        app.apply("b", |map| map.add_child(&root, "B")).unwrap();
+
+        app.selected = Some(a.clone());
+        assert!(app.duplicate_selected());
+        let copy = app.selected.clone().unwrap();
+        assert_ne!(copy, a);
+        let names: Vec<&str> = app
+            .map()
+            .root
+            .children
+            .iter()
+            .map(|node| node.text.as_str())
+            .collect();
+        assert_eq!(names, ["A", "A", "B"]);
+        assert_eq!(app.map().root.children[1].id, copy);
+
+        app.selected = Some(root.clone());
+        assert!(app.duplicate_selected());
+        let root_copy = app.selected.clone().unwrap();
+        assert_ne!(root_copy, root);
+        let children = &app.map().find(&root).unwrap().children;
+        assert_eq!(children.len(), 4);
+        assert_eq!(children[3].id, root_copy);
+        assert_eq!(children[3].text, "Central idea");
+    }
+
+    #[test]
+    fn search_matches_text_and_notes_in_document_order() {
+        let mut map = MindMap::new("Project", "Root");
+        let root = map.root.id.clone();
+        let alpha = map.add_child(&root, "Alpha planning").unwrap();
+        let subtask = map.add_child(&alpha, "alpha task").unwrap();
+        let beta = map.add_child(&root, "Beta").unwrap();
+        map.set_note(&beta, "Budget review for ALPHA").unwrap();
+
+        assert_eq!(
+            find_matching_nodes(&map, "alpha"),
+            vec![alpha.clone(), subtask.clone(), beta.clone()]
+        );
+        assert!(find_matching_nodes(&map, "budget").contains(&beta));
+        assert!(find_matching_nodes(&map, "missing").is_empty());
+        assert_eq!(ancestor_ids(&map, &subtask), vec![alpha, root]);
+    }
+
+    #[test]
+    fn search_navigation_expands_collapsed_ancestors_and_centers_the_match() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let branch = app
+            .apply("branch", |map| map.add_child(&root, "Branch"))
+            .unwrap();
+        let first = app
+            .apply("first", |map| map.add_child(&branch, "Needle one"))
+            .unwrap();
+        let second = app
+            .apply("second", |map| map.add_child(&branch, "Needle two"))
+            .unwrap();
+        app.apply("collapse", |map| map.set_collapsed(&branch, true))
+            .unwrap();
+        assert!(app.layout.get(&first).is_none());
+
+        app.search_open = true;
+        app.search_query = "needle".to_owned();
+        app.refresh_search_matches();
+        assert_eq!(app.search_matches, vec![first.clone(), second.clone()]);
+        assert_eq!(app.layout.len(), 2);
+
+        app.focus_search_match();
+        assert!(!app.map().find(&branch).unwrap().collapsed);
+        assert!(app.layout.get(&first).is_some());
+        assert_eq!(app.selected.as_deref(), Some(first.as_str()));
+        let center = app.layout.get(&first).unwrap().rect.center();
+        assert!((app.view_center.x - center.x).abs() < 0.01);
+        assert!((app.view_center.y - center.y).abs() < 0.01);
+
+        app.step_search(true);
+        assert_eq!(app.search_index, 1);
+        assert_eq!(app.selected.as_deref(), Some(second.as_str()));
+        app.step_search(true);
+        assert_eq!(app.search_index, 0);
+        app.step_search(false);
+        assert_eq!(app.search_index, 1);
+
+        app.close_search();
+        assert!(!app.search_open);
+        assert!(app.search_query.is_empty());
+        assert!(app.search_matches.is_empty());
+    }
+
+    #[test]
+    fn search_matches_refresh_after_document_edits() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        app.search_open = true;
+        app.search_query = "central".to_owned();
+        app.refresh_search_matches();
+        assert_eq!(app.search_matches, vec![root.clone()]);
+
+        app.apply("rename", |map| map.set_text(&root, "Renamed"))
+            .unwrap();
+        assert!(app.search_matches.is_empty());
+        assert_eq!(app.search_index, 0);
+        app.close_search();
+    }
+
+    #[test]
+    fn search_bar_renders_without_losing_the_query() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        app.apply("child", |map| map.add_child(&root, "Alpha"))
+            .unwrap();
+        app.search_open = true;
+        app.search_query = "alpha".to_owned();
+        app.refresh_search_matches();
+        let context = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 600.0),
+            )),
+            max_texture_side: Some(8192),
+            ..Default::default()
+        };
+        let mut output = context.run_ui(raw, |ui| {
+            egui::Panel::top("test_search_panel").show(ui, |ui| app.search_bar(ui));
+        });
+        output.textures_delta.clear();
+        assert_eq!(app.search_query, "alpha");
+        assert_eq!(app.search_matches.len(), 1);
+    }
+
+    #[test]
+    fn selected_roots_keeps_root_most_nodes_in_document_order() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let a = app.apply("a", |map| map.add_child(&root, "A")).unwrap();
+        let a1 = app.apply("a1", |map| map.add_child(&a, "A1")).unwrap();
+        let b = app.apply("b", |map| map.add_child(&root, "B")).unwrap();
+
+        app.select_many(vec![b.clone(), a.clone()]);
+        assert!(app.is_selected(&a));
+        assert!(app.is_selected(&b));
+        app.toggle_selection(a1.clone());
+        assert!(app.is_selected(&a1));
+        assert_eq!(app.selected_roots(), vec![a.clone(), b.clone()]);
+
+        app.toggle_selection(a1.clone());
+        assert!(!app.is_selected(&a1));
+        app.toggle_selection(b.clone());
+        assert_eq!(app.selected.as_deref(), Some(a.as_str()));
+        app.toggle_selection(a.clone());
+        assert!(app.selected.is_none());
+        assert!(app.extra_selected.is_empty());
+    }
+
+    #[test]
+    fn multi_selection_copy_paste_and_cut_work_as_one_step() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let a = app.apply("a", |map| map.add_child(&root, "A")).unwrap();
+        let b = app.apply("b", |map| map.add_child(&root, "B")).unwrap();
+        let c = app.apply("c", |map| map.add_child(&root, "C")).unwrap();
+
+        app.select_many(vec![a.clone(), b.clone()]);
+        app.copy_selected();
+        assert_eq!(app.node_clipboard.as_ref().map(Vec::len), Some(2));
+        app.select_single(c.clone());
+        assert!(app.paste_clipboard());
+        let mut pasted = app.selected.clone().into_iter().collect::<Vec<_>>();
+        pasted.extend(app.extra_selected.iter().cloned());
+        assert_eq!(pasted.len(), 2);
+        assert_eq!(app.map().find(&pasted[0]).unwrap().text, "A");
+        assert_eq!(app.map().find(&pasted[1]).unwrap().text, "B");
+        assert_eq!(app.map().find(&c).unwrap().children.len(), 2);
+        assert_eq!(app.map().node_count(), 6);
+
+        app.undo();
+        assert_eq!(app.map().node_count(), 4);
+        assert!(app.map().find(&c).unwrap().children.is_empty());
+
+        app.select_many(vec![a.clone(), b.clone()]);
+        assert!(app.cut_selected());
+        assert_eq!(app.map().node_count(), 2);
+        assert!(app.map().find(&a).is_none());
+        assert!(app.map().find(&b).is_none());
+        app.select_single(root.clone());
+        assert!(app.paste_clipboard());
+        let root_children: Vec<&str> = app
+            .map()
+            .root
+            .children
+            .iter()
+            .map(|node| node.text.as_str())
+            .collect();
+        assert_eq!(root_children, ["C", "A", "B"]);
+        assert_eq!(app.map().node_count(), 4);
+    }
+
+    #[test]
+    fn multi_selection_duplicate_and_delete_are_single_steps() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let a = app.apply("a", |map| map.add_child(&root, "A")).unwrap();
+        let b = app.apply("b", |map| map.add_child(&root, "B")).unwrap();
+
+        app.select_many(vec![a.clone(), b.clone()]);
+        assert!(app.duplicate_selected());
+        let names: Vec<&str> = app
+            .map()
+            .root
+            .children
+            .iter()
+            .map(|node| node.text.as_str())
+            .collect();
+        assert_eq!(names, ["A", "A", "B", "B"]);
+        assert_eq!(app.selected_in_document_order().len(), 2);
+        assert_eq!(app.map().node_count(), 5);
+        app.undo();
+        assert_eq!(app.map().node_count(), 3);
+
+        let a1 = app.apply("a1", |map| map.add_child(&a, "A1")).unwrap();
+        app.select_many(vec![a.clone(), a1.clone(), b.clone()]);
+        assert_eq!(app.selected_roots(), vec![a.clone(), b.clone()]);
+        app.delete_selected();
+        assert_eq!(app.map().node_count(), 1);
+        assert_eq!(app.selected.as_deref(), Some(root.as_str()));
+        app.undo();
+        assert_eq!(app.map().node_count(), 4);
+    }
+
+    #[test]
+    fn multi_selection_color_applies_to_all_and_undoes_together() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let a = app.apply("a", |map| map.add_child(&root, "A")).unwrap();
+        let b = app.apply("b", |map| map.add_child(&root, "B")).unwrap();
+        let ids = vec![a.clone(), b.clone()];
+
+        assert!(app.set_nodes_color(&ids, Some("#2f6fed")));
+        assert_eq!(
+            app.map().find(&a).unwrap().color.as_deref(),
+            Some("#2f6fed")
+        );
+        assert_eq!(
+            app.map().find(&b).unwrap().color.as_deref(),
+            Some("#2f6fed")
+        );
+        assert!(!app.set_nodes_color(&ids, Some("not-a-color")));
+        assert_eq!(
+            app.map().find(&a).unwrap().color.as_deref(),
+            Some("#2f6fed")
+        );
+        app.undo();
+        assert_eq!(app.map().find(&a).unwrap().color, None);
+        assert_eq!(app.map().find(&b).unwrap().color, None);
+    }
+
+    #[test]
+    fn drop_plan_uses_before_inside_after_zones_and_skips_descendants() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let a = app.apply("a", |map| map.add_child(&root, "A")).unwrap();
+        let a1 = app.apply("a1", |map| map.add_child(&a, "A1")).unwrap();
+        let b = app.apply("b", |map| map.add_child(&root, "B")).unwrap();
+        let context = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        app.prefs.animations = false;
+        app.begin_fit(&context, viewport);
+
+        let screen = app.to_screen_rect(app.layout.get(&b).unwrap().rect, viewport);
+        let top = egui::pos2(screen.center().x, screen.top() + 2.0);
+        let middle = screen.center();
+        let bottom = egui::pos2(screen.center().x, screen.bottom() - 2.0);
+        assert_eq!(
+            app.drop_plan_at(top, viewport, &a),
+            Some(DropPlan {
+                target: b.clone(),
+                position: DropPosition::Before,
+            })
+        );
+        assert_eq!(
+            app.drop_plan_at(middle, viewport, &a),
+            Some(DropPlan {
+                target: b.clone(),
+                position: DropPosition::Inside,
+            })
+        );
+        assert_eq!(
+            app.drop_plan_at(bottom, viewport, &a),
+            Some(DropPlan {
+                target: b.clone(),
+                position: DropPosition::After,
+            })
+        );
+
+        let a1_screen = app.to_screen_rect(app.layout.get(&a1).unwrap().rect, viewport);
+        assert_eq!(app.drop_plan_at(a1_screen.center(), viewport, &a), None);
+        let root_screen = app.to_screen_rect(app.layout.get(&root).unwrap().rect, viewport);
+        assert_eq!(
+            app.drop_plan_at(
+                egui::pos2(root_screen.center().x, root_screen.top() + 1.0),
+                viewport,
+                &a
+            ),
+            Some(DropPlan {
+                target: root,
+                position: DropPosition::Inside,
+            })
+        );
+
+        app.apply("down", |map| {
+            map.set_layout(LayoutKind::Down);
+            Ok(())
+        });
+        app.begin_fit(&context, viewport);
+        let screen = app.to_screen_rect(app.layout.get(&b).unwrap().rect, viewport);
+        let left = egui::pos2(screen.left() + 2.0, screen.center().y);
+        let right = egui::pos2(screen.right() - 2.0, screen.center().y);
+        assert_eq!(
+            app.drop_plan_at(left, viewport, &a)
+                .map(|plan| plan.position),
+            Some(DropPosition::Before)
+        );
+        assert_eq!(
+            app.drop_plan_at(right, viewport, &a)
+                .map(|plan| plan.position),
+            Some(DropPosition::After)
+        );
+    }
+
+    #[test]
+    fn dropping_reorders_siblings_and_reparents_the_selected_group() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let a = app.apply("a", |map| map.add_child(&root, "A")).unwrap();
+        let b = app.apply("b", |map| map.add_child(&root, "B")).unwrap();
+        let c = app.apply("c", |map| map.add_child(&root, "C")).unwrap();
+        let names = |map: &MindMap| -> Vec<String> {
+            map.root
+                .children
+                .iter()
+                .map(|node| node.text.clone())
+                .collect()
+        };
+
+        app.select_single(a.clone());
+        assert!(app.apply_drop(
+            &a,
+            &DropPlan {
+                target: c.clone(),
+                position: DropPosition::After,
+            }
+        ));
+        assert_eq!(names(app.map()), ["B", "C", "A"]);
+        assert!(app.map().find(&a).unwrap().pos.is_none());
+        app.undo();
+        assert_eq!(names(app.map()), ["A", "B", "C"]);
+
+        app.select_single(a.clone());
+        let depth = app.editor.undo_depth();
+        assert!(!app.apply_drop(
+            &a,
+            &DropPlan {
+                target: b.clone(),
+                position: DropPosition::Before,
+            }
+        ));
+        assert_eq!(app.editor.undo_depth(), depth);
+
+        app.select_many(vec![a.clone(), b.clone()]);
+        assert!(app.apply_drop(
+            &a,
+            &DropPlan {
+                target: c.clone(),
+                position: DropPosition::Inside,
+            }
+        ));
+        assert_eq!(app.map().root.children.len(), 1);
+        let child_names: Vec<&str> = app
+            .map()
+            .find(&c)
+            .unwrap()
+            .children
+            .iter()
+            .map(|node| node.text.as_str())
+            .collect();
+        assert_eq!(child_names, ["A", "B"]);
+        app.undo();
+        assert_eq!(names(app.map()), ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn language_preference_localizes_new_maps_and_persists() {
+        let directory = document_temp_dir("language");
+        let config = ConfigDir::new(directory.clone());
+        std::fs::write(directory.join("ui.conf"), "language=it\n").unwrap();
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), Some(config));
+        assert_eq!(app.lang, Lang::It);
+        app.new_map();
+        assert_eq!(app.map().title, "Mappa senza titolo");
+        assert_eq!(app.map().root.text, "Idea centrale");
+
+        app.set_language("en");
+        assert_eq!(app.lang, Lang::En);
+        let saved = std::fs::read_to_string(directory.join("ui.conf")).unwrap();
+        assert!(saved.contains("language=en"), "{saved}");
+        app.discard_choice = Some(true);
+        app.new_map();
+        assert_eq!(app.map().title, "Untitled map");
+        assert_eq!(app.map().root.text, "Central idea");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn png_format_metadata_is_wired() {
+        assert_eq!(ExportFormat::Png.label(), "PNG");
+        assert_eq!(ExportFormat::Png.extension(), "png");
+    }
+
+    #[test]
+    fn node_links_update_validation_and_indicator() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        assert!(app.set_node_link(&root, Some("  https://example.com/docs  ")));
+        assert_eq!(
+            app.map().find(&root).unwrap().link.as_deref(),
+            Some("https://example.com/docs")
+        );
+        assert!(app.linked.contains(&root));
+        assert!(app.set_node_link(&root, Some("docs/file.pdf")));
+
+        assert!(!app.set_node_link(&root, Some("javascript:alert(1)")));
+        assert!(app.error.is_some());
+        assert_eq!(
+            app.map().find(&root).unwrap().link.as_deref(),
+            Some("docs/file.pdf")
+        );
+
+        assert!(app.set_node_link(&root, None));
+        assert_eq!(app.map().find(&root).unwrap().link, None);
+        assert!(!app.linked.contains(&root));
+        app.undo();
+        assert_eq!(
+            app.map().find(&root).unwrap().link.as_deref(),
+            Some("docs/file.pdf")
+        );
+        assert!(app.linked.contains(&root));
+    }
+
+    #[test]
+    fn link_badge_is_hit_tested_at_the_node_corner() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let child = app
+            .apply("child", |map| map.add_child(&root, "Child"))
+            .unwrap();
+        app.apply("link", |map| {
+            map.set_link(&child, Some("https://example.com"))
+        })
+        .unwrap();
+        let context = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        app.prefs.animations = false;
+        app.begin_fit(&context, viewport);
+        let screen = app.to_screen_rect(app.layout.get(&child).unwrap().rect, viewport);
+        let badge = link_badge_rect(screen);
+        assert_eq!(
+            app.link_badge_at(badge.center(), viewport),
+            Some(child.clone())
+        );
+        assert_eq!(app.link_badge_at(screen.center(), viewport), None);
+        let root_screen = app.to_screen_rect(app.layout.get(&root).unwrap().rect, viewport);
+        assert_eq!(
+            app.link_badge_at(link_badge_rect(root_screen).center(), viewport),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_link_targets_report_an_error_without_launching() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let missing = "mappamente-missing-link-target-xyz.pdf";
+        app.apply("link", |map| map.set_link(&root, Some(missing)))
+            .unwrap();
+        app.open_node_link(&root);
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("not found")),
+            "unexpected error: {:?}",
+            app.error
         );
     }
 
@@ -4766,7 +7377,7 @@ mod tests {
         assert!(
             app.error
                 .as_deref()
-                .is_some_and(|error| error.contains("cambiata"))
+                .is_some_and(|error| error.contains("changed after the preview"))
         );
 
         // A new preview taken from the current document can be confirmed.
@@ -4879,7 +7490,7 @@ mod tests {
         assert!(
             app.error
                 .as_deref()
-                .is_some_and(|error| error.contains("non valide"))
+                .is_some_and(|error| error.contains("invalid changes"))
         );
     }
 
@@ -5274,6 +7885,229 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    #[test]
+    fn untitled_autosave_writes_a_draft_in_the_config_directory() {
+        let directory = document_temp_dir("draft-autosave");
+        let config = ConfigDir::new(directory.clone());
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), Some(config));
+        app.new_map();
+        let root = app.map().root.id.clone();
+        app.apply("edit draft", |map| {
+            map.set_text(&root, "Draft text").map(|_| ())
+        });
+        assert!(app.path.is_none());
+        assert!(app.editor.is_dirty());
+        assert!(app.draft_dirty);
+
+        app.last_edit_time_ms = now_ms().saturating_sub(AUTOSAVE_DELAY_MS + 1_000);
+        app.last_autosave_time_ms = now_ms().saturating_sub(AUTOSAVE_INTERVAL_MS + 1_000);
+        app.autosave();
+
+        let draft = io::draft::read_draft(&directory)
+            .unwrap()
+            .expect("untitled autosave should write a draft");
+        assert_eq!(draft.root.text, "Draft text");
+        assert!(app.path.is_none());
+        assert!(
+            app.editor.is_dirty(),
+            "writing a draft must not mark the document saved"
+        );
+        assert!(!app.draft_dirty);
+
+        // Nothing changed since the last snapshot: no write is attempted.
+        app.last_edit_time_ms = now_ms().saturating_sub(AUTOSAVE_DELAY_MS + 1_000);
+        app.last_autosave_time_ms = now_ms().saturating_sub(AUTOSAVE_INTERVAL_MS + 1_000);
+        let autosave_at = app.last_autosave_time_ms;
+        app.autosave();
+        assert_eq!(app.last_autosave_time_ms, autosave_at);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn untitled_draft_includes_uncommitted_inline_text() {
+        let directory = document_temp_dir("draft-typing");
+        let config = ConfigDir::new(directory.clone());
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), Some(config));
+        app.new_map();
+        let root = app.map().root.id.clone();
+        app.start_editing(root.clone(), false);
+        app.editing.as_mut().unwrap().buffer = "Typed but not committed".to_owned();
+        app.draft_dirty = true;
+        app.last_edit_time_ms = now_ms().saturating_sub(AUTOSAVE_DELAY_MS + 1_000);
+        app.last_autosave_time_ms = now_ms().saturating_sub(AUTOSAVE_INTERVAL_MS + 1_000);
+        app.autosave();
+
+        let draft = io::draft::read_draft(&directory)
+            .unwrap()
+            .expect("draft should exist");
+        assert_eq!(draft.root.text, "Typed but not committed");
+        assert_eq!(app.map().root.text, "Central idea");
+        assert_eq!(
+            app.editing.as_ref().unwrap().buffer,
+            "Typed but not committed"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn startup_offers_an_untitled_draft_and_restores_it_on_confirm() {
+        let directory = document_temp_dir("draft-restore");
+        let config = ConfigDir::new(directory.clone());
+        let mut draft = MindMap::new("My unsaved map", "Central idea");
+        let root = draft.root.id.clone();
+        draft.add_child(&root, "Keep me").unwrap();
+        draft.touch();
+        io::draft::write_draft(&directory, &draft).unwrap();
+
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), Some(config));
+        assert_eq!(app.screen, Screen::Editor);
+        assert!(app.pending_draft.is_some());
+        assert!(app.path.is_none());
+        assert!(!app.editor.is_dirty());
+
+        app.draft_choice = Some(rfd::MessageDialogResult::Yes);
+        app.handle_draft_recovery();
+
+        assert_eq!(app.screen, Screen::Editor);
+        assert_eq!(app.editor.map(), &draft);
+        assert!(app.path.is_none());
+        assert!(app.editor.is_dirty());
+        assert!(!app.autosave_suspended);
+        assert!(app.pending_draft.is_none());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|message| message.contains("draft restored")),
+            "unexpected error: {:?}",
+            app.error
+        );
+        // The draft stays on disk until the user saves or discards it.
+        assert_eq!(io::draft::read_draft(&directory).unwrap(), Some(draft));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn declining_an_untitled_draft_discards_it_and_returns_to_launcher() {
+        let directory = document_temp_dir("draft-discard");
+        let config = ConfigDir::new(directory.clone());
+        io::draft::write_draft(&directory, &MindMap::new("Old draft", "Root")).unwrap();
+
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), Some(config));
+        assert_eq!(app.screen, Screen::Editor);
+        assert!(app.pending_draft.is_some());
+
+        app.draft_choice = Some(rfd::MessageDialogResult::No);
+        app.handle_draft_recovery();
+
+        assert_eq!(app.screen, Screen::Launcher);
+        assert!(app.pending_draft.is_none());
+        assert!(io::draft::read_draft(&directory).unwrap().is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn saving_an_untitled_draft_to_a_file_removes_the_draft() {
+        let directory = document_temp_dir("draft-save");
+        let config_dir = directory.join("config");
+        let config = ConfigDir::new(config_dir.clone());
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), Some(config));
+        app.new_map();
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| {
+            map.set_text(&root, "Saved finally").map(|_| ())
+        });
+        app.last_edit_time_ms = now_ms().saturating_sub(AUTOSAVE_DELAY_MS + 1_000);
+        app.last_autosave_time_ms = now_ms().saturating_sub(AUTOSAVE_INTERVAL_MS + 1_000);
+        app.autosave();
+        assert!(io::draft::read_draft(&config_dir).unwrap().is_some());
+
+        let path = directory.join("saved.mappa");
+        app.save_as_override = Some(path.clone());
+        assert!(app.save_as(), "save as should succeed");
+
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert!(!app.editor.is_dirty());
+        assert!(
+            io::draft::read_draft(&config_dir).unwrap().is_none(),
+            "a saved document must not leave a draft behind"
+        );
+        assert_eq!(io::json::load(&path).unwrap().root.text, "Saved finally");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn discarding_an_untitled_document_removes_its_draft() {
+        let directory = document_temp_dir("draft-new");
+        let config_dir = directory.join("config");
+        let config = ConfigDir::new(config_dir.clone());
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), Some(config));
+        app.new_map();
+        let root = app.map().root.id.clone();
+        app.apply("edit", |map| map.set_text(&root, "Throwaway").map(|_| ()));
+        app.last_edit_time_ms = now_ms().saturating_sub(AUTOSAVE_DELAY_MS + 1_000);
+        app.last_autosave_time_ms = now_ms().saturating_sub(AUTOSAVE_INTERVAL_MS + 1_000);
+        app.autosave();
+        assert!(io::draft::read_draft(&config_dir).unwrap().is_some());
+
+        app.discard_choice = Some(true);
+        app.new_map();
+
+        assert!(app.path.is_none());
+        assert_eq!(app.map().title, "Untitled map");
+        assert!(io::draft::read_draft(&config_dir).unwrap().is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn untitled_draft_with_an_initial_file_restores_without_touching_the_file() {
+        let directory = document_temp_dir("draft-file");
+        let config_dir = directory.join("config");
+        let config = ConfigDir::new(config_dir.clone());
+        let path = directory.join("map.mappa");
+        let file_map = MindMap::new("On disk", "Original root");
+        io::json::save(&path, &file_map).unwrap();
+        let mut draft = MindMap::new("Unsaved", "Draft root");
+        draft.touch();
+        io::draft::write_draft(&config_dir, &draft).unwrap();
+
+        let mut app = MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), Some(config));
+        assert_eq!(app.screen, Screen::Editor);
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert!(app.pending_draft.is_some());
+
+        app.draft_choice = Some(rfd::MessageDialogResult::Yes);
+        app.handle_draft_recovery();
+
+        assert!(app.path.is_none());
+        assert_eq!(app.editor.map().title, "Unsaved");
+        assert!(app.editor.is_dirty());
+        assert_eq!(io::json::load(&path).unwrap(), file_map);
+        assert_eq!(io::draft::read_draft(&config_dir).unwrap(), Some(draft));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn declining_a_draft_keeps_an_explicitly_opened_file() {
+        let directory = document_temp_dir("draft-file-no");
+        let config_dir = directory.join("config");
+        let config = ConfigDir::new(config_dir.clone());
+        let path = directory.join("map.mappa");
+        let file_map = MindMap::new("On disk", "Original root");
+        io::json::save(&path, &file_map).unwrap();
+        io::draft::write_draft(&config_dir, &MindMap::new("Unsaved", "Draft root")).unwrap();
+
+        let mut app = MappamenteApp::new(Some(path.clone()), Some("dark".to_owned()), Some(config));
+        app.draft_choice = Some(rfd::MessageDialogResult::No);
+        app.handle_draft_recovery();
+
+        assert_eq!(app.screen, Screen::Editor);
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert_eq!(app.map().title, "On disk");
+        assert!(!app.editor.is_dirty());
+        assert!(io::draft::read_draft(&config_dir).unwrap().is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     fn export_temp_dir(label: &str) -> PathBuf {
         let directory = std::env::temp_dir().join(format!(
             "mappamente-async-export-{label}-{}-{}",
@@ -5287,10 +8121,16 @@ mod tests {
     #[test]
     fn export_spawn_returns_before_the_job_finishes() {
         let (gate_tx, gate_rx) = mpsc::channel();
-        let receiver = spawn_export("PDF", 1, egui::Context::default(), move || {
-            let _ = gate_rx.recv();
-            Ok(None)
-        });
+        let receiver = spawn_export(
+            "PDF",
+            1,
+            egui::Context::default(),
+            "export interrupted",
+            move || {
+                let _ = gate_rx.recv();
+                Ok(None)
+            },
+        );
 
         assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
         gate_tx.send(()).unwrap();
@@ -5303,7 +8143,7 @@ mod tests {
 
     #[test]
     fn export_spawn_preserves_a_pdf_detail() {
-        let receiver = spawn_export("PDF", 6, egui::Context::default(), || {
+        let receiver = spawn_export("PDF", 6, egui::Context::default(), "panic", || {
             Ok(Some("PDF esportato: 24 pagine (4×6)".to_owned()))
         });
 
@@ -5318,19 +8158,25 @@ mod tests {
 
     #[test]
     fn export_spawn_converts_a_worker_panic_to_an_error() {
-        let receiver = spawn_export("PDF", 7, egui::Context::default(), || {
-            panic!("forced export panic");
-        });
+        let receiver = spawn_export(
+            "PDF",
+            7,
+            egui::Context::default(),
+            "export interrupted",
+            || {
+                panic!("forced export panic");
+            },
+        );
 
         let outcome = receiver
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
-        assert!(outcome.result.unwrap_err().contains("errore interno"));
+        assert!(outcome.result.unwrap_err().contains("interrupted"));
     }
 
     #[test]
     fn export_spawn_reports_failure_without_panicking() {
-        let receiver = spawn_export("JPEG", 2, egui::Context::default(), || {
+        let receiver = spawn_export("JPEG", 2, egui::Context::default(), "panic", || {
             Err("disk full".to_owned())
         });
 
@@ -5342,8 +8188,8 @@ mod tests {
 
     #[test]
     fn consecutive_export_requests_each_report_once() {
-        let first = spawn_export("SVG", 3, egui::Context::default(), || Ok(None));
-        let second = spawn_export("PDF", 3, egui::Context::default(), || Ok(None));
+        let first = spawn_export("SVG", 3, egui::Context::default(), "panic", || Ok(None));
+        let second = spawn_export("PDF", 3, egui::Context::default(), "panic", || Ok(None));
 
         for receiver in [first, second] {
             let outcome = receiver
@@ -5366,7 +8212,7 @@ mod tests {
         let map = MindMap::new("Snapshot", "Original");
         let snapshot = map.clone();
         let worker_path = path.clone();
-        let receiver = spawn_export("SVG", 4, egui::Context::default(), move || {
+        let receiver = spawn_export("SVG", 4, egui::Context::default(), "panic", move || {
             export::export_svg(&snapshot, &worker_path)
                 .map(|()| None)
                 .map_err(|error| format!("{error:#}"))
@@ -5398,12 +8244,17 @@ mod tests {
             text_size_pt: 1.62,
         };
 
-        let notice = MappamenteApp::pdf_export_notice(&info);
+        let notice = MappamenteApp::pdf_export_notice(Lang::En, &info);
 
-        assert!(notice.contains("24 pagine (4×6)"), "{notice}");
-        assert!(notice.contains("scala 11%"), "{notice}");
-        assert!(notice.contains("testo ~1.6 pt"), "{notice}");
-        assert!(notice.contains("anteprima"), "{notice}");
+        assert!(notice.contains("24 pages (4×6)"), "{notice}");
+        assert!(notice.contains("scale 11%"), "{notice}");
+        assert!(notice.contains("text ~1.6 pt"), "{notice}");
+        assert!(notice.contains("preview"), "{notice}");
+
+        let italian = MappamenteApp::pdf_export_notice(Lang::It, &info);
+        assert!(italian.contains("24 pagine (4×6)"), "{italian}");
+        assert!(italian.contains("scala 11%"), "{italian}");
+        assert!(italian.contains("anteprima"), "{italian}");
     }
 
     #[test]
@@ -5418,12 +8269,12 @@ mod tests {
             text_size_pt: 15.0,
         };
 
-        let notice = MappamenteApp::pdf_export_notice(&info);
+        let notice = MappamenteApp::pdf_export_notice(Lang::En, &info);
 
-        assert!(notice.contains("1 pagina"), "{notice}");
-        assert!(notice.contains("scala 100%"), "{notice}");
-        assert!(notice.contains("testo ~15.0 pt"), "{notice}");
-        assert!(notice.contains("leggibile"), "{notice}");
+        assert!(notice.contains("1 page"), "{notice}");
+        assert!(notice.contains("scale 100%"), "{notice}");
+        assert!(notice.contains("text ~15.0 pt"), "{notice}");
+        assert!(notice.contains("readable"), "{notice}");
     }
 
     #[test]
@@ -6257,9 +9108,11 @@ mod tests {
         let (path, mut app) = markdown_app(&directory, "- Root\n  - Child\n");
         app.drag = Some(DragState {
             id: app.map().root.id.clone(),
-            grab: mappamente_core::Point::ZERO,
             start_screen: egui::pos2(10.0, 10.0),
             moved: true,
+            start_world: mappamente_core::Point::ZERO,
+            already_selected: true,
+            group: Vec::new(),
         });
 
         std::fs::write(&path, "- Root\n  - External\n").unwrap();
@@ -6494,13 +9347,14 @@ mod tests {
 
     #[test]
     fn recovery_age_is_relative_to_now() {
-        let age = recovery_age(now_ms() - 3_600_000);
+        let age = recovery_age(Lang::En, now_ms() - 3_600_000);
         assert!(age.contains("hour"), "unexpected age: {age}");
         assert!(
             !age.contains("day"),
             "epoch timestamp treated as a duration: {age}"
         );
-        assert_eq!(format_timestamp(0), "just now");
+        assert_eq!(format_timestamp(Lang::En, 0), "just now");
+        assert_eq!(format_timestamp(Lang::It, 0), "proprio ora");
     }
 
     #[test]

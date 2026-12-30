@@ -141,6 +141,7 @@ fn leaf(index: usize, spec: DatasetSpec) -> Node {
         id: node_id(index),
         text,
         note,
+        link: None,
         color: None,
         collapsed: false,
         pos: None,

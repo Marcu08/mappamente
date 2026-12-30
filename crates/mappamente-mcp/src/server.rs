@@ -144,7 +144,7 @@ impl MappamenteServer {
     }
 
     #[tool(
-        description = "Update one node. Supply at least one of text, note, color or collapsed. Color must be #RRGGBB or #RRGGBBAA; an empty string clears it. Text and notes are limited to 10,000 characters. Pass expected_modified_at to reject concurrent edits."
+        description = "Update one node. Supply at least one of text, note, link, color or collapsed. Link must be an http/https URL or a local path; an empty string clears it. Color must be #RRGGBB or #RRGGBBAA; an empty string clears it. Text and notes are limited to 10,000 characters. Pass expected_modified_at to reject concurrent edits."
     )]
     fn update_node(
         &self,
@@ -153,6 +153,7 @@ impl MappamenteServer {
         let changes = NodeChanges {
             text: params.text.as_deref(),
             note: params.note.as_deref(),
+            link: params.link.as_deref(),
             color: params.color.as_deref(),
             collapsed: params.collapsed,
         };
@@ -323,6 +324,9 @@ struct UpdateNodeParams {
     /// New note (maximum 10,000 characters).
     #[serde(default)]
     note: Option<String>,
+    /// New link (http/https URL or local path); an empty string clears it.
+    #[serde(default)]
+    link: Option<String>,
     /// New color (#RRGGBB or #RRGGBBAA); an empty string clears it.
     #[serde(default)]
     color: Option<String>,

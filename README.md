@@ -40,7 +40,7 @@ you can script. Editing, layout, themes and undo are local and instant.
 | **Edit in place** | Double-click a node (or press `F2`), then type. `Tab` adds a child, `Enter` adds a sibling, `Delete` removes a branch. |
 | **Drag to organise** | Drag a branch to move it, or drop it on another node to reparent it. Drag the background to pan. |
 | **Your data** | `.mappa` is readable JSON with a schema version. Writes are atomic and validated; autosave and recovery snapshots protect recent work. |
-| **Interop, not lock-in** | Import Markdown outlines; export Markdown, standalone SVG, PDF and JPEG with four themes. |
+| **Interop, not lock-in** | Import Markdown outlines; export Markdown, standalone SVG, PNG, PDF and JPEG with four themes, or copy the map as an image. |
 | **Agent-ready** | A stdio MCP server exposes reading and editing to Claude Desktop, Claude Code and other MCP clients; the GUI watches and reloads external edits. |
 | **AI assistant** | A built-in panel edits the live canvas through OpenAI, Anthropic, OpenCode and other providers. Every change is previewed first; Edit turns are one undo step, while NewDocument and ReplaceDocument are explicit document-level operations. |
 | **Calm chrome** | Floating icon toolbar, branch-coloured curved connectors, adaptive dot grid and a minimal status line. Short transitions can be disabled. |
@@ -66,7 +66,7 @@ the editing model:
 - the status line shows only file state, zoom and node count;
 - the theme follows the OS for new/welcome maps, while a manual choice, grid and
   motion settings persist in the user config directory, never next to maps;
-- SVG, PDF and JPEG exports reuse the same branch palette, text contrast and pill geometry. Use the toolbar export icon; PDF keeps vectors and selectable text and splits large maps into readable A3 pages (maximum 32), JPEG is rendered at 2× for crisp labels. If a map's geometry cannot be represented as a readable PDF within the page limit, the export fails explicitly and leaves any previous PDF untouched instead of writing an empty-looking file.
+- SVG, PNG, PDF and JPEG exports reuse the same branch palette, text contrast and pill geometry. Use the toolbar export icon; PDF keeps vectors and selectable text and splits large maps into readable A3 pages (maximum 32), PNG and JPEG are rendered at 2× for crisp labels (PNG is lossless), and **Copy as image** puts the same rendering on the system clipboard. If a map's geometry cannot be represented as a readable PDF within the page limit, the export fails explicitly and leaves any previous PDF untouched instead of writing an empty-looking file.
 
 See [docs/design.md](docs/design.md) for the rationale and token values.
 
@@ -117,24 +117,43 @@ Mappamente targets Windows x64, Linux x64 and macOS (arm64). Minimum Rust is
 **1.95**; `Cargo.lock` is committed and all CI commands use `--locked`. Windows
 builds and tests were verified locally. Linux tests, build and packaging were
 verified on Ubuntu 26.04.1 in WSL2; the GUI was started only with WSLg software
-rendering, not with hardware acceleration. macOS was not verified. CI is
-configured to produce a ZIP (Windows/macOS) or tar.gz (Linux) with a SHA-256
-checksum for each platform; the GitHub workflow has not yet run on this
-candidate because nothing was pushed, and it does not publish Releases or tags.
+rendering, not with hardware acceleration. macOS was not verified.
+
+CI produces, with the version read from `cargo pkgid -p mappamente`:
+
+- **Windows x64:** a ZIP, a per-user Inno Setup installer
+  (`Mappamente-<version>-windows-x64-setup.exe`) that installs the application,
+  Start Menu/Desktop shortcuts and the `.mappa` association without admin
+  rights;
+- **Linux x64:** a `.tar.gz` and a Debian package (`.deb`) with desktop entry,
+  MIME type, icon and documentation;
+- **macOS arm64:** a ZIP and a DMG containing a proper `Mappamente.app` bundle
+  with `Info.plist`, `.icns` icon and `.mappa` document type (ad-hoc signed by
+  default; Developer ID signing and notarisation are enabled when the signing
+  secrets are configured).
+
+Each file has a sibling SHA-256 checksum. Pushing a **`v*` tag** runs the
+`release` job, which downloads the artifacts, writes `SHA256SUMS.txt` (with an
+optional GPG `.asc` when `RELEASE_SIGNING_KEY` is set) and publishes a GitHub
+Release. Without the optional signing secrets, the Windows and macOS artifacts
+are unsigned.
 
 See [docs/BUILDING.md](docs/BUILDING.md) for Linux system dependencies, build
-commands, font fallback notes and macOS signing limitations. macOS archives
-contain a raw executable, not a signed `.app` bundle.
+commands, signing secrets and packaging details.
 
 ### Packaged Windows archive
 
 The Windows archive contains `mappamente-desktop.exe` (desktop, with the
 application icon embedded), `mappamente.exe` (CLI), `mappamente-mcp.exe`, the
 `assets/mappamente.ico` icon, the linked `docs/` files, README, CHANGELOG and
-both licenses. The Linux/macOS
-archives contain `mappamente-desktop`, `mappamente`, `mappamente-mcp` and the
-same documentation and licenses. The helper scripts under `scripts/` are
-source-tree tools and are not part of the binary archives.
+both licenses. The Inno Setup installer wraps the same files and registers the
+per-user `.mappa` association. The Linux/macOS archives contain
+`mappamente-desktop`, `mappamente`, `mappamente-mcp` and the same documentation
+and licenses; the Linux `.deb` installs the binaries in `/usr/bin` with a
+desktop entry and MIME type, while the macOS ZIP/DMG contain
+`Mappamente.app` alongside the CLI binaries. The helper scripts under
+`scripts/` and `packaging/` are source-tree tools and are not part of the binary
+archives.
 
 The Windows executables require the Microsoft Visual C++ 2015-2022
 Redistributable (x64); `VCRUNTIME140.dll` and the UCRT are not bundled. A clean
@@ -151,6 +170,12 @@ Windows installation without that runtime was not tested in this environment.
 | Undo / redo | `Ctrl+Z` / `Ctrl+Shift+Z` (or `Ctrl+Y`) |
 | AI assistant panel | `Ctrl+Shift+A` |
 | Sources (Fonti) | `Ctrl+Shift+F` |
+| Node panel | `Ctrl+Shift+I` |
+| Copy / cut / paste / duplicate branch | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+D` |
+| Multi-select node | `Ctrl+click` or `Shift+click` |
+| Select all nodes | `Ctrl+A` |
+| Search | `Ctrl+F` |
+| Next / previous match | `F3` or `Enter` / `Shift+F3` or `Shift+Enter` |
 | Save / save as | `Ctrl+S` / `Ctrl+Shift+S` |
 | Open / new | `Ctrl+O` / `Ctrl+N` |
 | Fit the map | `F` |
@@ -211,6 +236,12 @@ newer, the recovery file is ignored. A restored document stays dirty and
 autosave is suspended until you explicitly save it; if the file changed while
 the recovery prompt was open, that change is reported as a conflict rather than
 being overwritten.
+
+Untitled documents have no file path for a sibling snapshot, so their draft is
+written to `draft.mappa` in the user config directory after the same idle
+delay, including uncommitted inline text. On the next start, if a draft exists,
+Mappamente asks whether to restore it. The draft is removed once the document is
+saved to a file or its discard is confirmed; it is never written next to maps.
 
 ### Recent documents
 
@@ -470,7 +501,35 @@ to launch the URL or open the local file with the system default app, and
   reparent, pan/zoom/fit, layout and theme switching, undo/redo, save and save
   as, open dialog, drag & drop, unsaved-change guard, floating toolbar, adaptive
   grid and branch-aware node/connector colors.
-- **Documents:** tree model, short stable IDs, notes, colors, collapsed
+- **Node panel:** select a node and press `Ctrl+Shift+I` (or the sliders icon)
+  to edit its note, link, pick one of the eight accent colors or reset it to
+  automatic, and fold/unfold its branch. Nodes with a note show a small dot on
+  the canvas and nodes with a link show a clickable arrow badge that opens the
+  URL or local file with the system default application.
+- **Branch clipboard:** copy, cut, paste and duplicate whole subtrees with
+  `Ctrl+C`/`Ctrl+X`/`Ctrl+V`/`Ctrl+D` or from the **⋯** menu. Pasted copies get
+  fresh IDs, keep notes, colors and folded state, drop manual positions so the
+  layout places them next to the new parent, and are one undo step. The root
+  cannot be cut; pasting into a folded node expands it.
+- **Search:** `Ctrl+F` filters nodes and notes case-insensitively, highlights
+  matches on the canvas and jumps to them with `Enter`/`Shift+Enter` or
+  `F3`/`Shift+F3`; jumping to a hidden match expands its folded ancestors.
+- **Drag reorder:** while dragging, the outer bands of a node show an insertion
+  line before/after it (top/bottom in vertical layouts, left/right in the
+  top-down layout) and drop the branch as its sibling; the central band
+  highlights the node and drops the branch as its child.
+- **Multi-selection:** `Ctrl+click`/`Shift+click` toggles nodes, `Ctrl+A`
+  selects all. Selected groups can be dragged, colored, copied, cut, pasted,
+  duplicated and deleted as one undoable step; only root-most selected branches
+  are moved or copied, and the node panel shows the count and applies colors to
+  every selected node.
+- **Node links:** each node can store an `http`/`https` URL or a local file
+  path in its optional `link` field (validated, 4,096 characters max; other URL
+  schemes are rejected). Edit it from the node panel, open it from the panel
+  button or by clicking the arrow badge on the canvas; the MCP `update_node`
+  tool accepts the same field. The model is shared with nodes, so links survive
+  copy/paste, duplicate, undo/redo, recovery and exports of the `.mappa` file.
+- **Documents:** tree model, short stable IDs, notes, links, colors, collapsed
   branches, manual positions, validation, forward-compatible JSON.
 - **Layouts:** bilateral tree, radial, logical and top-down; wrapped labels with Unicode
   widths; deterministic output; no overlaps.
@@ -480,17 +539,20 @@ to launch the URL or open the local file with the system default app, and
 - **AI:** side panel with OpenAI, Anthropic, OpenCode Console/Go/local, OpenRouter,
   Groq, DeepSeek, Mistral, Gemini, xAI, Ollama, LM Studio and custom endpoints;
   OS keyring storage; preview-confirmed Edit, NewDocument and ReplaceDocument.
-- **Formats:** native `.mappa`/`.json`, Markdown outlines, SVG, PDF and JPEG with the shared
-  branch palette. PDF uses selectable vector text and tiles large maps onto A3
-  pages, up to 32 pages; unreadable extreme geometry fails explicitly instead of
-  producing an empty document. JPEG is capped at 16,384 px per side and
-  64,000,000 pixels total.
+- **Formats:** native `.mappa`/`.json`, Markdown outlines, SVG, PNG, PDF and JPEG with the shared
+  branch palette, plus **Copy as image** to the system clipboard. PDF uses
+  selectable vector text and tiles large maps onto A3 pages, up to 32 pages;
+  unreadable extreme geometry fails explicitly instead of producing an empty
+  document. PNG and JPEG are capped at 16,384 px per side and 64,000,000 pixels
+  total.
+- **Interface language:** the whole UI is available in English and Italian. It
+  follows the OS language by default and can be switched from **⋯ → Language**;
+  the choice is stored in `ui.conf`.
 - **Engineering:** CI matrix for Linux/Windows/macOS, `clippy -D warnings`,
   rustdoc clean, dual license.
 
-Not implemented yet: node notes/colors UI, collapse toggle in the canvas,
-OPML/FreeMind, PNG export and provider-native tool calling. PDF export is
-implemented. See the [roadmap](#roadmap).
+Not implemented yet: collapse toggle directly on the canvas node, OPML/FreeMind
+and provider-native tool calling. See the [roadmap](#roadmap).
 
 ## File format
 
@@ -537,7 +599,7 @@ crates/
   mappamente/          lib + two binaries
     cli.rs             new | convert | render | gui
     gui.rs             editing canvas (eframe)
-    export.rs          SVG, PDF and JPEG export pipeline
+    export.rs          SVG, PNG, PDF and JPEG export pipeline
     file_assoc.rs      per-user .mappa association on Windows
     file_watch.rs      watches the open file for external changes
     style.rs           semantic visual tokens and egui theme
@@ -584,14 +646,13 @@ and start a fresh editor history.
 | 1 | Core model, JSON, layout, undo, CI, licenses | Done |
 | 2 | CLI, Markdown, SVG, preview window, shortcut | Done |
 | 3 | Editing canvas: inline edit, add/delete, drag/reparent, save, undo | Done |
-| 4 | OPML / FreeMind, PNG export | Planned; PDF and JPEG export are available |
+| 4 | OPML / FreeMind, PNG export | Partial: PNG, PDF and JPEG export are available; OPML/FreeMind planned |
 | 5 | MCP server, live reload, client setup | Done |
 | 6 | AI panel with provider selection, keyring and live edits | Done |
-| 7 | Installer, file associations, packaging | Partial: associations and packaging done; installer planned |
+| 7 | Installer, file associations, packaging | Done: per-user Inno Setup installer, `.app`/DMG, `.deb`, tag-driven GitHub Releases; code signing/notarization enabled when repository secrets are set |
 
-PDF/JPEG export, per-user `.mappa` associations and CI packaging are available
-in 0.4.0. OPML/FreeMind, PNG export, a full installer and signing remain future
-work.
+PDF/PNG/JPEG export, per-user `.mappa` associations, installers, packages and
+tag-driven Releases are available. OPML/FreeMind remains future work.
 
 ## Development
 

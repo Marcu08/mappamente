@@ -1,8 +1,8 @@
-//! Export the current map to SVG, PDF or JPEG.
+//! Export the current map to SVG, PDF, PNG or JPEG.
 //!
 //! SVG is rendered by the headless core renderer. PDF keeps vectors and text
-//! through `svg2pdf`; JPEG is rasterised from the same SVG with `resvg` so the
-//! three formats share one layout and one palette.
+//! through `svg2pdf`; PNG and JPEG are rasterised from the same SVG with
+//! `resvg` so all formats share one layout and one palette.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -519,6 +519,23 @@ pub fn export_jpeg(map: &MindMap, path: &Path) -> Result<()> {
     write_export(path, &bytes)
 }
 
+/// Exports the map as a lossless PNG at the same bounded raster size as JPEG.
+pub fn export_png(map: &MindMap, path: &Path) -> Result<()> {
+    let markup = svg::to_svg(map, &SvgOptions::default());
+    let tree = svg_tree(&markup)?;
+    let (size, rgba) = render_jpeg_surface(&tree)?;
+    let bytes = encode_png_rgba(size.width, size.height, rgba)?;
+    write_export(path, &bytes)
+}
+
+/// Renders the map to RGBA pixels for the system clipboard ("copy as image").
+pub fn render_map_rgba(map: &MindMap) -> Result<(u32, u32, Vec<u8>)> {
+    let markup = svg::to_svg(map, &SvgOptions::default());
+    let tree = svg_tree(&markup)?;
+    let (size, rgba) = render_jpeg_surface(&tree)?;
+    Ok((size.width, size.height, rgba))
+}
+
 fn render_jpeg_surface(tree: &resvg::usvg::Tree) -> Result<(JpegSize, Vec<u8>)> {
     let tree_size = tree.size();
     let Some(size) = jpeg_size(tree_size.width(), tree_size.height()) else {
@@ -547,6 +564,17 @@ fn encode_jpeg_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Vec<u8>> {
     image::DynamicImage::ImageRgba8(image)
         .write_to(&mut encoded, image::ImageFormat::Jpeg)
         .context("cannot encode the JPEG image")?;
+    Ok(encoded.into_inner())
+}
+
+fn encode_png_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Vec<u8>> {
+    let Some(image) = image::RgbaImage::from_raw(width, height, rgba) else {
+        return Err(anyhow!("cannot build the PNG image buffer"));
+    };
+    let mut encoded = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .context("cannot encode the PNG image")?;
     Ok(encoded.into_inner())
 }
 
@@ -1086,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn exports_svg_pdf_and_jpeg() {
+    fn exports_svg_pdf_png_and_jpeg() {
         let map = sample();
 
         let svg_path = temp_path("svg");
@@ -1101,6 +1129,14 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF"));
         assert!(pdf.len() > 1_000);
 
+        let png_path = temp_path("png");
+        export_png(&map, &png_path).unwrap();
+        let png = std::fs::read(&png_path).unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert!(png.len() > 1_000);
+        let image = image::open(&png_path).unwrap();
+        assert!(u64::from(image.width()) * u64::from(image.height()) <= MAX_JPEG_PIXELS);
+
         let jpeg_path = temp_path("jpg");
         export_jpeg(&map, &jpeg_path).unwrap();
         let jpeg = std::fs::read(&jpeg_path).unwrap();
@@ -1109,9 +1145,29 @@ mod tests {
         let image = image::open(&jpeg_path).unwrap();
         assert!(u64::from(image.width()) * u64::from(image.height()) <= MAX_JPEG_PIXELS);
 
-        for path in [svg_path, pdf_path, jpeg_path] {
+        for path in [svg_path, pdf_path, png_path, jpeg_path] {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn png_matches_the_jpeg_raster_and_clipboard_surface() {
+        let mut map = sample();
+        map.theme = "light".to_owned();
+        let path = temp_path("png");
+        export_png(&map, &path).unwrap();
+        let decoded = image::open(&path).unwrap().to_rgba8();
+        let (width, height, rgba) = render_map_rgba(&map).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (width, height));
+        assert_eq!(decoded.as_raw().len(), width as usize * height as usize * 4);
+        assert_eq!(decoded.as_raw(), &rgba);
+        let [expected, ..] = mappamente_core::theme::parse_hex("#f7f8fb").unwrap();
+        let pixel = decoded.get_pixel(2, 2);
+        assert!(
+            i32::from(pixel[0]).abs_diff(i32::from(expected)) <= 2,
+            "PNG is lossless: unexpected background pixel {pixel:?}"
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

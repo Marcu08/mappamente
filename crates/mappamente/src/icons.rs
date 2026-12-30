@@ -22,6 +22,7 @@ pub(crate) enum Icon {
     Layout,
     Theme,
     Grid,
+    Inspector,
 }
 
 /// Draws `icon` centered in `rect` using `color`.
@@ -53,6 +54,7 @@ pub(crate) fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Layout => ctx.layout(),
         Icon::Theme => ctx.theme(),
         Icon::Grid => ctx.grid(),
+        Icon::Inspector => ctx.inspector(),
     }
 }
 
@@ -349,6 +351,18 @@ impl<'p> IconCtx<'p> {
                 let y = 6.0 + row as f32 * 6.0;
                 self.circle_fill(self.p(x, y), 1.25);
             }
+        }
+    }
+
+    fn inspector(&self) {
+        // Three property sliders with knobs at different positions.
+        for (y, knob_x) in [(6.5, 9.0), (12.0, 15.0), (17.5, 7.0)] {
+            let knob = self.p(knob_x, y);
+            let gap = 2.6 * self.scale;
+            self.line(self.p(4.0, y), Pos2::new(knob.x - gap, knob.y));
+            self.line(Pos2::new(knob.x + gap, knob.y), self.p(20.0, y));
+            self.painter
+                .circle_stroke(knob, 2.2 * self.scale, self.stroke);
         }
     }
 }

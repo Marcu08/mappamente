@@ -2,6 +2,57 @@
 
 All notable changes to Mappamente are documented here.
 
+## [Unreleased]
+
+### Added
+
+- **Untitled draft recovery**: new maps that have not been saved yet write an
+  autosaved draft to `draft.mappa` in the user config directory, including
+  uncommitted inline text. On the next start Mappamente offers to restore it;
+  the draft is removed after a successful Save/Save As or an explicit discard.
+- **Node inspector panel**: the toolbar sliders button (`Ctrl+Shift+I`) opens a
+  panel for the selected node with its note, eight accent color swatches plus
+  automatic reset, and fold/unfold for the branch. Notes are saved in `.mappa`,
+  shared with MCP/AI, and marked by a small dot on the canvas.
+- **Branch clipboard**: copy, cut, paste and duplicate subtrees (`Ctrl+C`,
+  `Ctrl+X`, `Ctrl+V`, `Ctrl+D` and the **⋯** menu). Copies receive fresh IDs,
+  preserve notes/colors/collapsed state, clear manual positions, expand a
+  folded paste target, and commit as one undo step; the root cannot be cut.
+- **Search bar**: `Ctrl+F` searches node labels and notes case-insensitively,
+  highlights matches on the canvas, reports `1 di N` / `Nessun risultato`, and
+  navigates with `Enter`/`Shift+Enter` or `F3`/`Shift+F3`, expanding folded
+  ancestors and centring the view on the match.
+- **Drag sibling reorder**: dropping on the outer bands of a node inserts the
+  dragged branch before/after it as a sibling with a drawn insertion line; the
+  central band keeps reparenting as a child with a highlight ring, expanding a
+  folded target. No-op drops leave history untouched.
+- **Multi-selection**: `Ctrl+click`/`Shift+click` toggles nodes and `Ctrl+A`
+  selects all; selected groups can be dragged, colored from the node panel,
+  copied, cut, pasted, duplicated and deleted in one undo step. Only root-most
+  selected branches are moved/copied; hidden descendants are pruned on collapse
+  or delete.
+- **UI localization (English / Italian)**: all user-facing strings live in a
+  typed `i18n` catalogue with English and Italian translations. The UI follows
+  the OS locale and can be switched from **⋯ → Language → System / Italiano /
+  English**; the choice is stored in `ui.conf`.
+- **PNG export and Copy as image**: the export menu adds `Export PNG…` (lossless
+  raster at the same bounded 2× size as JPEG) and `Copy as image`, which renders
+  the map to RGBA and puts it on the system clipboard through `arboard`.
+- **Clickable node links**: optional `link` field on nodes (`http`/`https` URL
+  or local path, validated, 4,096 characters max, other schemes rejected). The
+  node panel edits/opens/removes the link, nodes with a link show a clickable
+  arrow badge on the canvas that opens the target with the system default app,
+  and the MCP `update_node` tool accepts the same field. `.mappa` stays schema
+  version 1 because the field is optional and omitted when absent.
+- **Distribution**: `packaging/windows/mappamente.iss` (per-user Inno Setup
+  installer with shortcuts and `.mappa` association),
+  `packaging/macos/build-app.sh` + `Info.plist.in` (`.app` with `.icns`,
+  document type, ad-hoc or Developer ID signing, optional notarisation, ZIP and
+  DMG), and `packaging/linux/build-deb.sh` + `.desktop`/MIME files (`.deb`
+  package). CI builds all packages, supports optional Authenticode/macOS/GPG
+  signing secrets, and a new `release` job publishes a GitHub Release with
+  `SHA256SUMS.txt` when a `v*` tag is pushed.
+
 ## [0.4.0] - 2026-12-03
 
 ### Added

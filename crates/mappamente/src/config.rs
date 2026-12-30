@@ -6,7 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// Directory holding the small user-local UI files (`ui.conf`, `recent.json`).
+/// Directory holding the user-local files (`ui.conf`, `recent.json`,
+/// `draft.mappa`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigDir(PathBuf);
 

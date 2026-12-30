@@ -9,6 +9,7 @@ use std::fs;
 use mappamente_core::theme::Palette;
 
 use crate::config::ConfigDir;
+use crate::i18n::Lang;
 
 /// View preferences persisted between sessions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub struct UiPrefs {
     pub grid: bool,
     /// Whether short transitions are enabled.
     pub animations: bool,
+    /// Manual language choice: `"system"`, `"en"` or `"it"`.
+    pub language: String,
 }
 
 impl Default for UiPrefs {
@@ -27,6 +30,7 @@ impl Default for UiPrefs {
             theme: None,
             grid: true,
             animations: true,
+            language: "system".to_owned(),
         }
     }
 }
@@ -56,6 +60,13 @@ impl UiPrefs {
                 }
                 "grid" => prefs.grid = value != "off",
                 "animations" => prefs.animations = value != "off",
+                "language" => {
+                    let normalized = value.to_ascii_lowercase();
+                    prefs.language = match normalized.as_str() {
+                        "en" | "it" => normalized,
+                        _ => "system".to_owned(),
+                    };
+                }
                 _ => {}
             }
         }
@@ -75,9 +86,10 @@ impl UiPrefs {
         }
         let theme = self.theme.as_deref().unwrap_or("system");
         let text = format!(
-            "theme={theme}\ngrid={}\nanimations={}\n",
+            "theme={theme}\ngrid={}\nanimations={}\nlanguage={}\n",
             if self.grid { "on" } else { "off" },
-            if self.animations { "on" } else { "off" }
+            if self.animations { "on" } else { "off" },
+            self.language
         );
         let _ = fs::write(path, text);
     }
@@ -89,6 +101,16 @@ impl UiPrefs {
             .clone()
             .or_else(|| system_theme.map(str::to_owned))
             .unwrap_or_else(|| "dark".to_owned())
+    }
+
+    /// Resolves the UI language, following the OS unless manually chosen.
+    #[must_use]
+    pub fn lang_or(&self, system: Lang) -> Lang {
+        match self.language.as_str() {
+            "en" => Lang::En,
+            "it" => Lang::It,
+            _ => system,
+        }
     }
 }
 
@@ -108,6 +130,7 @@ mod tests {
             theme: Some("ocean".to_owned()),
             grid: false,
             animations: false,
+            language: "it".to_owned(),
         };
 
         prefs.save_in(Some(&config));
@@ -144,5 +167,30 @@ mod tests {
             ..UiPrefs::default()
         };
         assert_eq!(manual.theme_or(Some("dark")), "paper");
+    }
+
+    #[test]
+    fn language_follows_the_system_unless_overridden() {
+        let defaults = UiPrefs::default();
+        assert_eq!(defaults.lang_or(Lang::It), Lang::It);
+        assert_eq!(defaults.lang_or(Lang::En), Lang::En);
+
+        let forced = UiPrefs {
+            language: "en".to_owned(),
+            ..UiPrefs::default()
+        };
+        assert_eq!(forced.lang_or(Lang::It), Lang::En);
+
+        let invalid = "language=fr\n";
+        let path = std::env::temp_dir().join(format!(
+            "mappamente-prefs-lang-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        let config = ConfigDir::new(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("ui.conf"), invalid).unwrap();
+        assert_eq!(UiPrefs::load_in(Some(&config)).language, "system");
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

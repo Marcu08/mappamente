@@ -51,6 +51,9 @@ pub struct Node {
     /// Optional longer note. Not shown in the main canvas.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Optional link: an http/https URL or a local file path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
     /// Optional accent color in `#RRGGBB` or `#RRGGBBAA` form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
@@ -71,6 +74,7 @@ impl PartialEq for Node {
             if left.id != right.id
                 || left.text != right.text
                 || left.note != right.note
+                || left.link != right.link
                 || left.color != right.color
                 || left.collapsed != right.collapsed
                 || left.pos != right.pos
@@ -112,6 +116,7 @@ impl Node {
             id: self.id.clone(),
             text: self.text.clone(),
             note: self.note.clone(),
+            link: self.link.clone(),
             color: self.color.clone(),
             collapsed: self.collapsed,
             pos: self.pos,
@@ -142,6 +147,7 @@ impl Node {
                         id: node.id.clone(),
                         text: node.text.clone(),
                         note: node.note.clone(),
+                        link: node.link.clone(),
                         color: node.color.clone(),
                         collapsed: node.collapsed,
                         pos: node.pos,
@@ -205,6 +211,7 @@ impl Node {
             id: fresh_id('n'),
             text: text.into(),
             note: String::new(),
+            link: None,
             color: None,
             collapsed: false,
             pos: None,
@@ -437,6 +444,7 @@ impl MindMap {
                 id: id.clone(),
                 text: text.into(),
                 note: String::new(),
+                link: None,
                 color: None,
                 collapsed: false,
                 pos: None,
@@ -532,6 +540,25 @@ impl MindMap {
         self.find_mut(id)
             .ok_or_else(|| Error::NodeNotFound(id.to_owned()))?
             .note = note.into();
+        Ok(())
+    }
+
+    /// Sets or clears the external link of a node (URL or local path).
+    ///
+    /// Empty or whitespace-only values clear the link. Only `http`/`https`
+    /// URLs and plain local paths are accepted; other URL schemes are rejected
+    /// so a document cannot smuggle executable handlers.
+    pub fn set_link(&mut self, id: &str, link: Option<&str>) -> Result<()> {
+        let normalized = link
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if let Some(value) = &normalized {
+            validate_node_link(value)?;
+        }
+        self.find_mut(id)
+            .ok_or_else(|| Error::NodeNotFound(id.to_owned()))?
+            .link = normalized;
         Ok(())
     }
 
@@ -884,6 +911,65 @@ fn validate_sources(sources: &[Source]) -> Result<()> {
     Ok(())
 }
 
+/// Maximum length of a node link.
+pub const MAX_NODE_LINK_CHARS: usize = 4096;
+
+fn validate_node_link(link: &str) -> Result<()> {
+    let link = link.trim();
+    if link.is_empty() {
+        return Err(Error::Parse("a node link is empty".to_owned()));
+    }
+    if link.chars().count() > MAX_NODE_LINK_CHARS {
+        return Err(Error::Parse(format!(
+            "a node link is too long ({} characters; maximum {MAX_NODE_LINK_CHARS})",
+            link.chars().count()
+        )));
+    }
+    if link.chars().any(char::is_control) {
+        return Err(Error::Parse(
+            "a node link contains control characters".to_owned(),
+        ));
+    }
+    if let Some(scheme) = unsupported_link_scheme(link) {
+        return Err(Error::Parse(format!(
+            "unsupported node link scheme {scheme:?}; use http, https or a local path"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the scheme when `link` looks like a URL with a scheme other than
+/// http/https. Windows drive paths (`C:\...`) are treated as local paths.
+fn unsupported_link_scheme(link: &str) -> Option<&str> {
+    let (prefix, rest) = link.split_once(':')?;
+    let scheme_chars = !prefix.is_empty()
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !scheme_chars {
+        return None;
+    }
+    let drive_path = prefix.chars().count() == 1
+        && prefix.chars().all(|c| c.is_ascii_alphabetic())
+        && (rest.starts_with('\\') || rest.starts_with('/'));
+    if drive_path {
+        return None;
+    }
+    // `http://host` and `https://host` are the only allowed URL schemes.
+    if rest.starts_with("//") {
+        if prefix.eq_ignore_ascii_case("http") || prefix.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        return Some(prefix);
+    }
+    // Non-`//` schemes such as `javascript:` or `mailto:` are rejected; a bare
+    // `name: something` with spaces is still a filesystem path.
+    if rest.starts_with(' ') || rest.starts_with('\t') {
+        return None;
+    }
+    Some(prefix)
+}
+
 fn validate_node<'a>(node: &'a Node, seen: &mut HashSet<&'a str>) -> Result<()> {
     // Pre-order walk with an explicit stack: validation order is unchanged.
     let mut stack = vec![node];
@@ -893,6 +979,9 @@ fn validate_node<'a>(node: &'a Node, seen: &mut HashSet<&'a str>) -> Result<()> 
         }
         if !seen.insert(node.id.as_str()) {
             return Err(Error::DuplicateId(node.id.clone()));
+        }
+        if let Some(link) = &node.link {
+            validate_node_link(link)?;
         }
         if let Some(color) = &node.color
             && !is_valid_color(color)
@@ -1367,5 +1456,59 @@ mod tests {
         assert!(!is_valid_color("000000"));
         assert!(!is_valid_color("#fff"));
         assert!(!is_valid_color("#gggggg"));
+    }
+
+    #[test]
+    fn node_links_are_normalized_validated_and_compared() {
+        let mut map = MindMap::new("Links", "Root");
+        let root = map.root.id.clone();
+        let original = map.clone();
+
+        map.set_link(&root, Some("  https://example.com/path  "))
+            .unwrap();
+        assert_eq!(
+            map.find(&root).unwrap().link.as_deref(),
+            Some("https://example.com/path")
+        );
+        assert_ne!(map.find(&root).unwrap(), original.find(&root).unwrap());
+
+        map.set_link(&root, Some("docs/reference.pdf")).unwrap();
+        map.set_link(&root, Some(r"C:\Users\me\notes.txt")).unwrap();
+        assert_eq!(
+            map.find(&root).unwrap().link.as_deref(),
+            Some(r"C:\Users\me\notes.txt")
+        );
+
+        for bad in [
+            "javascript:alert(1)",
+            "mailto:user@example.com",
+            "file:///etc/passwd",
+            "ftp://example.com/archive",
+            "https://example.com/\nnext",
+        ] {
+            assert!(map.set_link(&root, Some(bad)).is_err(), "{bad}");
+        }
+        // Failed updates leave the previous link untouched.
+        assert_eq!(
+            map.find(&root).unwrap().link.as_deref(),
+            Some(r"C:\Users\me\notes.txt")
+        );
+
+        map.set_link(&root, Some("   ")).unwrap();
+        assert_eq!(map.find(&root).unwrap().link, None);
+
+        let too_long = format!("https://example.com/{}", "a".repeat(MAX_NODE_LINK_CHARS));
+        assert!(map.set_link(&root, Some(&too_long)).is_err());
+    }
+
+    #[test]
+    fn implicit_drive_links_are_validated_on_load() {
+        let mut map = MindMap::new("Links", "Root");
+        map.root.link = Some("javascript:alert(1)".to_owned());
+        assert!(map.validate().is_err());
+        map.root.link = Some("https://example.com".to_owned());
+        assert!(map.validate().is_ok());
+        map.root.link = None;
+        assert!(map.validate().is_ok());
     }
 }

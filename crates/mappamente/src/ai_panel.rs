@@ -16,9 +16,8 @@ use mappamente_ai::{
 };
 use mappamente_core::MindMap;
 
+use crate::i18n::{Lang, Text, fill};
 use crate::style::{self, Tokens};
-
-const WELCOME: &str = "Ciao! Posso creare, riordinare o riscrivere la mappa. Ti mostro sempre un'anteprima: le modifiche si applicano solo se confermi.";
 /// Bounds the user's own message so the outgoing context stays predictable.
 const MAX_USER_TEXT_CHARS: usize = 10_000;
 /// Height of the composer without an error message.
@@ -46,19 +45,19 @@ pub(crate) enum AiMode {
 }
 
 impl AiMode {
-    fn label(self) -> &'static str {
+    fn label(self, lang: Lang) -> &'static str {
         match self {
-            Self::Edit => "Modifica",
-            Self::NewDocument => "Nuovo documento",
-            Self::ReplaceDocument => "Sostituisci",
+            Self::Edit => Text::AiModeEdit.get(lang),
+            Self::NewDocument => Text::AiModeNewDocument.get(lang),
+            Self::ReplaceDocument => Text::AiModeReplaceDocument.get(lang),
         }
     }
 
-    fn description(self) -> &'static str {
+    fn description(self, lang: Lang) -> &'static str {
         match self {
-            Self::Edit => "Modifica la mappa corrente con un'anteprima.",
-            Self::NewDocument => "Genera una nuova mappa da un documento vuoto.",
-            Self::ReplaceDocument => "Genera una nuova mappa e sostituisci quella corrente.",
+            Self::Edit => Text::AiModeEditHelp.get(lang),
+            Self::NewDocument => Text::AiModeNewHelp.get(lang),
+            Self::ReplaceDocument => Text::AiModeReplaceHelp.get(lang),
         }
     }
 
@@ -192,6 +191,8 @@ pub(crate) struct AiPanel {
     request_base: Option<MindMap>,
     /// Mode captured with the request so a later UI change cannot reinterpret it.
     request_mode: AiMode,
+    /// Current UI language, refreshed by `ui` every frame.
+    lang: Lang,
 }
 
 impl AiPanel {
@@ -208,7 +209,7 @@ impl AiPanel {
             key_status: KeySource::Missing,
             initialized: false,
             settings_open: false,
-            messages: vec![ChatEntry::status(WELCOME)],
+            messages: vec![ChatEntry::status(Text::AiWelcome.get(Lang::En))],
             input: String::new(),
             busy: false,
             error: None,
@@ -225,6 +226,7 @@ impl AiPanel {
             request_origin: None,
             request_base: None,
             request_mode: AiMode::Edit,
+            lang: Lang::En,
         }
     }
 
@@ -234,7 +236,16 @@ impl AiPanel {
         ui: &mut egui::Ui,
         map: &MindMap,
         tokens: &Tokens,
+        lang: Lang,
     ) -> Option<AiPanelAction> {
+        if self.lang != lang {
+            // Keep the single initial welcome entry in sync with the chosen UI
+            // language until the user starts a conversation.
+            if self.messages.len() == 1 && self.messages[0].kind == EntryKind::Status {
+                self.messages[0].text = Text::AiWelcome.get(lang).to_owned();
+            }
+            self.lang = lang;
+        }
         if !self.initialized {
             self.initialized = true;
             self.key_status = key_source(self.preset());
@@ -276,8 +287,10 @@ impl AiPanel {
         if !reply.trim().is_empty() {
             self.messages.push(ChatEntry::assistant(reply));
         }
-        self.messages.push(ChatEntry::status(format!(
-            "{applied} azioni applicate · Ctrl+Z per annullare"
+        self.messages.push(ChatEntry::status(fill(
+            self.lang,
+            Text::AiApplied,
+            &[&applied.to_string()],
         )));
         self.error = None;
     }
@@ -289,13 +302,9 @@ impl AiPanel {
             self.messages.push(ChatEntry::assistant(reply));
         }
         self.messages.push(ChatEntry::status(match mode {
-            AiMode::NewDocument => {
-                "Nuovo documento creato. La mappa precedente è rimasta invariata."
-            }
-            AiMode::ReplaceDocument => {
-                "Documento sostituito. La cronologia precedente non è più attiva."
-            }
-            AiMode::Edit => "Modifica applicata.",
+            AiMode::NewDocument => Text::AiNewCreated.get(self.lang),
+            AiMode::ReplaceDocument => Text::AiReplaced.get(self.lang),
+            AiMode::Edit => Text::AiEditApplied.get(self.lang),
         }));
         self.error = None;
         self.pending = None;
@@ -376,22 +385,17 @@ impl AiPanel {
     /// Rejects the pending preview, recording it in the chat history.
     pub(crate) fn reject_pending(&mut self) {
         self.cancel_pending();
-        self.messages.push(ChatEntry::status(
-            "Anteprima rifiutata: la mappa non è stata modificata.",
-        ));
+        self.messages
+            .push(ChatEntry::status(Text::AiPreviewRejected.get(self.lang)));
     }
 
     /// Rejects a preview that no longer matches the examined document.
     pub(crate) fn stale_preview(&mut self) {
         self.pending = None;
         self.pending_mode = AiMode::Edit;
-        self.messages.push(ChatEntry::error(
-            "Anteprima non valida: la mappa è cambiata. Genera una nuova anteprima.".to_owned(),
-        ));
-        self.error = Some(
-            "La mappa è cambiata dopo l'anteprima: conferma rifiutata. Nessuna modifica applicata."
-                .to_owned(),
-        );
+        self.messages
+            .push(ChatEntry::error(Text::AiPreviewStale.get(self.lang)));
+        self.error = Some(Text::AiPreviewChanged.get(self.lang).to_owned());
     }
 
     fn preset(&self) -> &'static ProviderPreset {
@@ -412,10 +416,11 @@ impl AiPanel {
     }
 
     fn header(&mut self, ui: &mut egui::Ui, tokens: &Tokens) {
+        let lang = self.lang;
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Assistente AI")
+                RichText::new(Text::AiPanelTitle.get(lang))
                     .strong()
                     .size(style::FONT_TITLE)
                     .color(tokens.text),
@@ -425,7 +430,7 @@ impl AiPanel {
                     .add_enabled(
                         !self.busy,
                         egui::Button::new(
-                            RichText::new("Nuova chat")
+                            RichText::new(Text::AiNewChat.get(lang))
                                 .size(style::FONT_SMALL)
                                 .color(tokens.text_muted),
                         )
@@ -439,7 +444,7 @@ impl AiPanel {
             });
         });
         ui.label(
-            RichText::new("Crea e riordina la mappa con il linguaggio naturale.")
+            RichText::new(Text::AiSubtitle.get(lang))
                 .size(style::FONT_SMALL)
                 .color(tokens.text_muted),
         );
@@ -447,11 +452,12 @@ impl AiPanel {
     }
 
     fn mode_selector(&mut self, ui: &mut egui::Ui, tokens: &Tokens) {
+        let lang = self.lang;
         let mut chosen = self.mode;
         ui.add_enabled_ui(!self.busy, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for mode in [AiMode::Edit, AiMode::NewDocument, AiMode::ReplaceDocument] {
-                    ui.selectable_value(&mut chosen, mode, mode.label());
+                    ui.selectable_value(&mut chosen, mode, mode.label(lang));
                 }
             });
         });
@@ -461,7 +467,7 @@ impl AiPanel {
             self.cancel_pending();
         }
         ui.label(
-            RichText::new(self.mode.description())
+            RichText::new(self.mode.description(lang))
                 .size(style::FONT_SMALL)
                 .color(tokens.text_faint),
         );
@@ -469,6 +475,7 @@ impl AiPanel {
     }
 
     fn settings(&mut self, ui: &mut egui::Ui, tokens: &Tokens) {
+        let lang = self.lang;
         let mut load_models = false;
         let mut settings_open = self.settings_open;
         egui::Frame::default()
@@ -477,9 +484,9 @@ impl AiPanel {
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 let label = if settings_open {
-                    "▾ Provider e modello"
+                    format!("▾ {}", Text::AiProviderModel.get(lang))
                 } else {
-                    "▸ Provider e modello"
+                    format!("▸ {}", Text::AiProviderModel.get(lang))
                 };
                 if ui
                     .add(
@@ -515,7 +522,7 @@ impl AiPanel {
                     );
                     ui.add_space(style::SPACE_1);
 
-                    field_label(ui, tokens, "Modello");
+                    field_label(ui, tokens, Text::AiModel.get(lang));
                     ui.horizontal(|ui| {
                         let button_width = 118.0;
                         ui.add(
@@ -527,7 +534,8 @@ impl AiPanel {
                             .add_enabled(
                                 !self.models_busy,
                                 egui::Button::new(
-                                    RichText::new("Carica modelli").size(style::FONT_SMALL),
+                                    RichText::new(Text::AiLoadModels.get(lang))
+                                        .size(style::FONT_SMALL),
                                 )
                                 .fill(tokens.surface)
                                 .stroke(Stroke::new(1.0, tokens.border)),
@@ -542,7 +550,7 @@ impl AiPanel {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
-                                RichText::new("Recupero i modelli dal provider…")
+                                RichText::new(Text::AiLoadingModels.get(lang))
                                     .size(style::FONT_SMALL)
                                     .color(tokens.text_muted),
                             );
@@ -557,49 +565,52 @@ impl AiPanel {
                     }
                     if !self.models.is_empty() {
                         egui::ComboBox::from_id_salt("ai_model_list")
-                            .selected_text(format!(
-                                "Scegli tra i {} modelli disponibili",
-                                self.models.len()
+                            .selected_text(fill(
+                                lang,
+                                Text::AiChooseModel,
+                                &[&self.models.len().to_string()],
                             ))
                             .width(ui.available_width())
                             .show_ui(ui, |ui| {
-                                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                                    for model in &self.models {
-                                        let label = match model.name.as_deref() {
-                                            Some(name) if name != model.id => {
-                                                format!("{name} ({})", model.id)
-                                            }
-                                            _ => model.id.clone(),
-                                        };
-                                        ui.selectable_value(
-                                            &mut self.model,
-                                            model.id.clone(),
-                                            label,
-                                        );
-                                    }
-                                });
+                                egui::ScrollArea::vertical()
+                                    .max_height(260.0)
+                                    .show(ui, |ui| {
+                                        for model in &self.models {
+                                            let label = match model.name.as_deref() {
+                                                Some(name) if name != model.id => {
+                                                    format!("{name} ({})", model.id)
+                                                }
+                                                _ => model.id.clone(),
+                                            };
+                                            ui.selectable_value(
+                                                &mut self.model,
+                                                model.id.clone(),
+                                                label,
+                                            );
+                                        }
+                                    });
                             });
                     }
 
-                    field_label(ui, tokens, "Base URL");
+                    field_label(ui, tokens, Text::AiBaseUrl.get(lang));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.base_url)
                             .desired_width(f32::INFINITY)
                             .hint_text("https://provider.example/v1"),
                     );
 
-                    field_label(ui, tokens, "API key");
+                    field_label(ui, tokens, Text::AiApiKey.get(lang));
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.api_key_input)
                                 .password(true)
                                 .desired_width(150.0)
-                                .hint_text("incolla la chiave"),
+                                .hint_text(Text::AiPasteKey.get(lang)),
                         );
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Salva").size(style::FONT_SMALL),
+                                    RichText::new(Text::AiSave.get(lang)).size(style::FONT_SMALL),
                                 )
                                 .fill(tokens.surface)
                                 .stroke(Stroke::new(1.0, tokens.border)),
@@ -611,7 +622,7 @@ impl AiPanel {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Rimuovi").size(style::FONT_SMALL),
+                                    RichText::new(Text::AiRemove.get(lang)).size(style::FONT_SMALL),
                                 )
                                 .fill(tokens.surface)
                                 .stroke(Stroke::new(1.0, tokens.border)),
@@ -626,41 +637,31 @@ impl AiPanel {
                     let (text, color) = if !self.api_key_input.trim().is_empty()
                         && self.key_status == KeySource::Missing
                     {
-                        (
-                            "Chiave inserita per questa sessione (non ancora salvata).".to_owned(),
-                            tokens.text_muted,
-                        )
+                        (Text::AiKeySession.get(lang).to_owned(), tokens.text_muted)
                     } else {
                         match self.key_status {
-                            KeySource::Keyring => (
-                                "Chiave salvata nel keyring di sistema.".to_owned(),
-                                tokens.text_muted,
-                            ),
+                            KeySource::Keyring => {
+                                (Text::AiKeyKeyring.get(lang).to_owned(), tokens.text_muted)
+                            }
                             KeySource::Environment => (
-                                format!("Chiave letta da {}.", preset.key_env),
+                                fill(lang, Text::AiKeyEnv, &[preset.key_env]),
                                 tokens.text_muted,
                             ),
                             KeySource::Missing if preset.needs_key => (
-                                format!(
-                                    "Nessuna chiave: inseriscila o imposta {}.",
-                                    preset.key_env
-                                ),
+                                fill(lang, Text::AiKeyMissing, &[preset.key_env]),
                                 tokens.warning,
                             ),
-                            KeySource::Missing => (
-                                "Nessuna chiave necessaria per questo provider.".to_owned(),
-                                tokens.text_muted,
-                            ),
+                            KeySource::Missing => {
+                                (Text::AiKeyNotNeeded.get(lang).to_owned(), tokens.text_muted)
+                            }
                         }
                     };
                     ui.label(RichText::new(text).size(style::FONT_SMALL).color(color));
 
                     ui.label(
-                        RichText::new(
-                            "La mappa corrente viene inviata al provider scelto. Le chiavi non vengono scritte nei file .mappa.",
-                        )
-                        .size(style::FONT_SMALL)
-                        .color(tokens.text_faint),
+                        RichText::new(Text::AiPrivacy.get(lang))
+                            .size(style::FONT_SMALL)
+                            .color(tokens.text_faint),
                     );
                 }
             });
@@ -728,8 +729,9 @@ impl AiPanel {
     }
 
     fn conversation(&mut self, ui: &mut egui::Ui, tokens: &Tokens) -> Option<AiPanelAction> {
+        let lang = self.lang;
         for entry in &self.messages {
-            bubble(ui, entry, tokens);
+            bubble(ui, entry, tokens, lang);
             ui.add_space(style::SPACE_2);
         }
 
@@ -739,7 +741,7 @@ impl AiPanel {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(
-                    RichText::new("In attesa del provider…")
+                    RichText::new(Text::AiWaiting.get(lang))
                         .size(style::FONT_SMALL)
                         .color(tokens.text_muted),
                 );
@@ -751,6 +753,7 @@ impl AiPanel {
     /// Renders the pending preview and returns a confirm action when clicked.
     /// The preview is removed here so a repeated confirm cannot apply twice.
     fn preview_block(&mut self, ui: &mut egui::Ui, tokens: &Tokens) -> Option<AiPanelAction> {
+        let lang = self.lang;
         let preview = self.pending.as_ref()?;
         let mode = self.pending_mode;
         let document_mode = mode.creates_document();
@@ -773,26 +776,32 @@ impl AiPanel {
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 let title = match mode {
-                    AiMode::Edit => "Anteprima modifiche proposte",
-                    AiMode::NewDocument => "Anteprima nuovo documento",
-                    AiMode::ReplaceDocument => "Anteprima sostituzione documento",
+                    AiMode::Edit => Text::AiPreviewEdits.get(lang),
+                    AiMode::NewDocument => Text::AiPreviewNew.get(lang),
+                    AiMode::ReplaceDocument => Text::AiPreviewReplace.get(lang),
                 };
+                ui.label(RichText::new(title).strong().color(tokens.text));
                 ui.label(
-                    RichText::new(title)
-                        .strong()
-                        .color(tokens.text),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Aggiunti {added} · Modificati {updated} · Spostati {moved} · Eliminati {deleted} · Altri {global}"
+                    RichText::new(fill(
+                        lang,
+                        Text::AiPreviewCounts,
+                        &[
+                            &added.to_string(),
+                            &updated.to_string(),
+                            &moved.to_string(),
+                            &deleted.to_string(),
+                            &global.to_string(),
+                        ],
                     ))
                     .size(style::FONT_SMALL)
                     .color(tokens.text_muted),
                 );
                 if destructive {
                     ui.label(
-                        RichText::new(format!(
-                            "Attenzione: {deleted} eliminazione/i distruttive"
+                        RichText::new(fill(
+                            lang,
+                            Text::AiPreviewDestructive,
+                            &[&deleted.to_string()],
                         ))
                         .size(style::FONT_SMALL)
                         .color(tokens.warning),
@@ -804,21 +813,21 @@ impl AiPanel {
                     .show(ui, |ui| {
                         if preview.changes.is_empty() {
                             ui.label(
-                                RichText::new("Nessuna modifica")
+                                RichText::new(Text::AiNoChanges.get(lang))
                                     .size(style::FONT_SMALL)
                                     .color(tokens.text_faint),
                             );
                         }
                         for change in &preview.changes {
-                            change_row(ui, change, tokens);
+                            change_row(ui, change, tokens, lang);
                         }
                     });
                 ui.add_space(style::SPACE_2);
                 ui.horizontal_wrapped(|ui| {
                     let confirm_label = match mode {
-                        AiMode::Edit => "Conferma modifiche",
-                        AiMode::NewDocument => "Crea documento",
-                        AiMode::ReplaceDocument => "Sostituisci",
+                        AiMode::Edit => Text::AiConfirmEdits.get(lang),
+                        AiMode::NewDocument => Text::AiCreateDocument.get(lang),
+                        AiMode::ReplaceDocument => Text::AiReplace.get(lang),
                     };
                     confirm = ui
                         .add(
@@ -834,7 +843,7 @@ impl AiPanel {
                     reject = ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Rifiuta").size(style::FONT_BUTTON),
+                                RichText::new(Text::AiReject.get(lang)).size(style::FONT_BUTTON),
                             )
                             .fill(tokens.surface)
                             .stroke(Stroke::new(1.0, tokens.border)),
@@ -844,12 +853,8 @@ impl AiPanel {
                 if document_mode {
                     ui.label(
                         RichText::new(match mode {
-                            AiMode::NewDocument => {
-                                "Il documento corrente resta invariato finché non confermi."
-                            }
-                            AiMode::ReplaceDocument => {
-                                "La sostituzione avviene solo dopo questa conferma."
-                            }
+                            AiMode::NewDocument => Text::AiKeepUnchanged.get(lang),
+                            AiMode::ReplaceDocument => Text::AiReplaceAfterConfirm.get(lang),
                             AiMode::Edit => "",
                         })
                         .size(style::FONT_SMALL)
@@ -870,6 +875,7 @@ impl AiPanel {
     }
 
     fn composer(&mut self, ui: &mut egui::Ui, map: &MindMap, tokens: &Tokens) {
+        let lang = self.lang;
         ui.add_space(style::SPACE_2);
         if let Some(error) = &self.error {
             egui::ScrollArea::vertical()
@@ -896,7 +902,7 @@ impl AiPanel {
                         .margin(0)
                         .desired_rows(3)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Chiedi una modifica alla mappa… (Ctrl+Invio per inviare)"),
+                        .hint_text(Text::AiComposerHint.get(lang)),
                 )
             });
         if input.inner.has_focus() {
@@ -914,7 +920,7 @@ impl AiPanel {
                 .add_enabled(
                     !self.busy && !self.input.trim().is_empty(),
                     egui::Button::new(
-                        RichText::new("Invia")
+                        RichText::new(Text::AiSend.get(lang))
                             .size(style::FONT_BUTTON)
                             .color(tokens.accent_text),
                     )
@@ -930,9 +936,13 @@ impl AiPanel {
             }
             if let Some((input, output)) = self.usage {
                 ui.label(
-                    RichText::new(format!("token: {input} in / {output} out"))
-                        .size(style::FONT_SMALL)
-                        .color(tokens.text_faint),
+                    RichText::new(fill(
+                        lang,
+                        Text::AiTokens,
+                        &[&input.to_string(), &output.to_string()],
+                    ))
+                    .size(style::FONT_SMALL)
+                    .color(tokens.text_faint),
                 );
             }
         });
@@ -953,8 +963,10 @@ impl AiPanel {
             return;
         }
         if user_text.chars().count() > MAX_USER_TEXT_CHARS {
-            self.set_error(AiError::InvalidSettings(format!(
-                "the message is too long (maximum {MAX_USER_TEXT_CHARS} characters)"
+            self.set_error(AiError::InvalidSettings(fill(
+                self.lang,
+                Text::AiMessageTooLong,
+                &[&MAX_USER_TEXT_CHARS.to_string()],
             )));
             return;
         }
@@ -964,7 +976,10 @@ impl AiPanel {
         // They are generated against an independent blank document; the
         // preview result is the complete document that will be created.
         let base = if mode.creates_document() {
-            let mut blank = MindMap::new("Untitled map", "Central idea");
+            let mut blank = MindMap::new(
+                Text::UntitledMap.get(self.lang),
+                Text::CentralIdea.get(self.lang),
+            );
             blank.layout = map.layout;
             blank.theme = map.theme.clone();
             blank
@@ -1104,9 +1119,8 @@ impl AiPanel {
             && !origin.matches(map)
         {
             self.invalidate_for_document();
-            self.messages.push(ChatEntry::status(
-                "Risposta AI ignorata: il documento è cambiato durante la richiesta.",
-            ));
+            self.messages
+                .push(ChatEntry::status(Text::AiResponseIgnored.get(self.lang)));
             ctx.request_repaint();
             return;
         }
@@ -1129,7 +1143,7 @@ impl AiPanel {
                 self.request_origin = None;
                 self.request_base = None;
                 self.set_error(AiError::Network(
-                    "the AI worker stopped without a response".to_owned(),
+                    Text::AiWorkerStopped.get(self.lang).to_owned(),
                 ));
                 return;
             }
@@ -1162,12 +1176,12 @@ impl AiPanel {
                         let reply = plan.reply.trim();
                         self.messages
                             .push(ChatEntry::assistant(if reply.is_empty() {
-                                "(nessuna modifica)"
+                                Text::AiNoMapChange.get(self.lang)
                             } else {
                                 reply
                             }));
                         self.messages
-                            .push(ChatEntry::status("Nessuna modifica alla mappa."));
+                            .push(ChatEntry::status(Text::AiNoMapChanges.get(self.lang)));
                         self.error = None;
                     }
                     Ok(plan) => match build_preview(&base, &plan) {
@@ -1179,8 +1193,10 @@ impl AiPanel {
                                 preview.expected = map.clone();
                             }
                             let total = preview.changes.len();
-                            self.messages.push(ChatEntry::status(format!(
-                                "Anteprima pronta: {total} modifiche proposte. Conferma o rifiuta."
+                            self.messages.push(ChatEntry::status(fill(
+                                self.lang,
+                                Text::AiPreviewReady,
+                                &[&total.to_string()],
                             )));
                             self.pending = Some(preview);
                             self.pending_mode = mode;
@@ -1217,10 +1233,8 @@ impl AiPanel {
                     self.models_receiver = None;
                     self.models_busy = false;
                     self.models_error = Some(
-                        AiError::Network(
-                            "the model list worker stopped without a response".to_owned(),
-                        )
-                        .to_string(),
+                        AiError::Network(Text::AiModelsWorkerStopped.get(self.lang).to_owned())
+                            .to_string(),
                     );
                     ctx.request_repaint();
                     return;
@@ -1234,8 +1248,7 @@ impl AiPanel {
             Ok(models) => {
                 self.models = models;
                 if self.models.is_empty() {
-                    self.models_error =
-                        Some("il provider non ha restituito modelli utilizzabili.".to_owned());
+                    self.models_error = Some(Text::AiNoUsableModels.get(self.lang).to_owned());
                 }
             }
             Err(error) => self.models_error = Some(error.to_string()),
@@ -1255,7 +1268,8 @@ impl AiPanel {
         }
         self.session_id = new_session_id();
         self.messages.clear();
-        self.messages.push(ChatEntry::status(WELCOME));
+        self.messages
+            .push(ChatEntry::status(Text::AiWelcome.get(self.lang)));
         self.usage = None;
         self.error = None;
         self.cancel_pending();
@@ -1286,20 +1300,22 @@ fn counts(preview: &PlanPreview) -> (usize, usize, usize, usize, usize) {
     result
 }
 
-fn change_row(ui: &mut egui::Ui, change: &PreviewChange, tokens: &Tokens) {
+fn change_row(ui: &mut egui::Ui, change: &PreviewChange, tokens: &Tokens, lang: Lang) {
     let (kind, color, detail) = match change {
-        PreviewChange::Added { text, parent, .. } => {
-            ("Aggiunto", tokens.success, format!("{text} · in {parent}"))
-        }
+        PreviewChange::Added { text, parent, .. } => (
+            Text::AiChangeAdded.get(lang),
+            tokens.success,
+            fill(lang, Text::AiChangeIn, &[text, parent]),
+        ),
         PreviewChange::Updated {
             id,
             field,
             before,
             after,
         } => (
-            "Modificato",
+            Text::AiChangeModified.get(lang),
             tokens.accent,
-            format!("{id} · {field}: {before} → {after}"),
+            fill(lang, Text::AiChangeField, &[id, field, before, after]),
         ),
         PreviewChange::Moved {
             id,
@@ -1308,23 +1324,33 @@ fn change_row(ui: &mut egui::Ui, change: &PreviewChange, tokens: &Tokens) {
             to_parent,
             to_index,
         } => (
-            "Spostato",
+            Text::AiChangeMoved.get(lang),
             tokens.warning,
-            format!("{id} · da {from_parent}[{from_index}] a {to_parent}[{to_index}]"),
+            fill(
+                lang,
+                Text::AiChangeMoveFromTo,
+                &[
+                    id,
+                    from_parent,
+                    &from_index.to_string(),
+                    to_parent,
+                    &to_index.to_string(),
+                ],
+            ),
         ),
         PreviewChange::Deleted { id, text, .. } => (
-            "Eliminato",
+            Text::AiChangeDeleted.get(lang),
             tokens.error,
-            format!("{text} ({id}) · distruttivo"),
+            fill(lang, Text::AiChangeDeletedItem, &[text, id]),
         ),
         PreviewChange::Global {
             field,
             before,
             after,
         } => (
-            "Generale",
+            Text::AiChangeGeneral.get(lang),
             tokens.accent,
-            format!("{field}: {before} → {after}"),
+            fill(lang, Text::AiChangeFieldValue, &[field, before, after]),
         ),
     };
     ui.horizontal(|ui| {
@@ -1351,7 +1377,7 @@ fn field_label(ui: &mut egui::Ui, tokens: &Tokens, text: &str) {
     );
 }
 
-fn bubble(ui: &mut egui::Ui, entry: &ChatEntry, tokens: &Tokens) {
+fn bubble(ui: &mut egui::Ui, entry: &ChatEntry, tokens: &Tokens, lang: Lang) {
     let max_width = (ui.available_width() * 0.84).max(160.0);
     let corner = egui::CornerRadius::same(style::RADIUS_PANEL);
     let margin = Margin::symmetric(10, 8);
@@ -1374,7 +1400,7 @@ fn bubble(ui: &mut egui::Ui, entry: &ChatEntry, tokens: &Tokens) {
                     ui.set_max_width(max_width);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("Errore: {}", entry.text))
+                            RichText::new(fill(lang, Text::AiErrorPrefix, &[&entry.text]))
                                 .size(style::FONT_BUTTON)
                                 .color(tokens.error),
                         )
@@ -1392,7 +1418,7 @@ fn bubble(ui: &mut egui::Ui, entry: &ChatEntry, tokens: &Tokens) {
                         ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
                             ui.set_max_width(max_width);
                             ui.label(
-                                RichText::new("Tu")
+                                RichText::new(Text::AiYou.get(lang))
                                     .strong()
                                     .size(style::FONT_SMALL)
                                     .color(tokens.accent),
@@ -1418,7 +1444,7 @@ fn bubble(ui: &mut egui::Ui, entry: &ChatEntry, tokens: &Tokens) {
                 .show(ui, |ui| {
                     ui.set_max_width(max_width);
                     ui.label(
-                        RichText::new("AI")
+                        RichText::new(Text::AiAssistant.get(lang))
                             .strong()
                             .size(style::FONT_SMALL)
                             .color(tokens.text_muted),
@@ -1530,6 +1556,7 @@ mod tests {
             request_origin: None,
             request_base: None,
             request_mode: AiMode::Edit,
+            lang: Lang::En,
         };
         let history = panel.history();
         assert_eq!(history.len(), 2);
@@ -1745,6 +1772,7 @@ mod tests {
             request_origin: None,
             request_base: None,
             request_mode: AiMode::Edit,
+            lang: Lang::En,
         };
         let context = egui::Context::default();
         panel.send(&context, &map);

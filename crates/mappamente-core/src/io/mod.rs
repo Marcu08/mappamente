@@ -1,5 +1,6 @@
 //! Reading and writing map files.
 
+pub mod draft;
 pub mod json;
 pub mod lock;
 pub mod markdown;

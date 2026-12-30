@@ -481,6 +481,22 @@ mod tests {
     }
 
     #[test]
+    fn node_link_round_trips_and_is_omitted_when_absent() {
+        let mut map = MindMap::new("Links", "Root");
+        let root = map.root.id.clone();
+        let child = map.add_child(&root, "Child").unwrap();
+
+        let text = to_string(&map).unwrap();
+        assert!(!text.contains("\"link\""));
+
+        map.set_link(&child, Some("https://example.com/docs"))
+            .unwrap();
+        let text = to_string(&map).unwrap();
+        assert!(text.contains("\"link\": \"https://example.com/docs\""));
+        assert_eq!(from_str(&text).unwrap(), map);
+    }
+
+    #[test]
     fn json_roundtrip_preserves_everything() {
         let map = sample();
         let text = to_string(&map).unwrap();

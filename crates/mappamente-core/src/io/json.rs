@@ -425,16 +425,25 @@ mod tests {
         let directory = temp_dir("save-free");
         let path = directory.join("map.mappa");
         let map = sample();
+        // `try_save_if_current` reports a busy lock as `Ok(None)`; on loaded
+        // Linux runners the non-blocking flock can observe the just-closed
+        // descriptor for a few milliseconds, so retry briefly like autosave.
+        let save = |expected: Option<u64>| {
+            for _ in 0..100 {
+                if let Some(result) = try_save_if_current(&path, &map, expected).unwrap() {
+                    return result;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the lock stayed busy while no writer was active");
+        };
+        assert_eq!(save(None), SaveResult::Saved(map.modified_at));
         assert_eq!(
-            try_save_if_current(&path, &map, None).unwrap(),
-            Some(SaveResult::Saved(map.modified_at))
-        );
-        assert_eq!(
-            try_save_if_current(&path, &map, Some(1)).unwrap(),
-            Some(SaveResult::Conflict {
+            save(Some(1)),
+            SaveResult::Conflict {
                 expected: Some(1),
                 actual: Some(map.modified_at),
-            })
+            }
         );
         std::fs::remove_dir_all(directory).unwrap();
     }

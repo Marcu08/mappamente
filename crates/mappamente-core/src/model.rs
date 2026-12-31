@@ -293,13 +293,39 @@ impl Node {
     }
 }
 
-/// Reserved for cross-links between branches (not rendered yet).
+/// Maximum number of cross-links stored in one map.
+pub const MAX_LINKS: usize = 1_000;
+
+/// Maximum length of a cross-link label, in characters.
+pub const MAX_LINK_LABEL_CHARS: usize = 500;
+
+/// A cross-link between two branches of the map.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Link {
+    /// One endpoint.
     pub from: NodeId,
+    /// The other endpoint.
     pub to: NodeId,
+    /// Optional short label drawn on the connector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+}
+
+fn link_matches(link: &Link, a: &str, b: &str) -> bool {
+    (link.from == a && link.to == b) || (link.from == b && link.to == a)
+}
+
+fn normalize_cross_link_label(label: Option<&str>) -> Result<Option<String>> {
+    let trimmed = label.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(value) = trimmed
+        && value.chars().count() > MAX_LINK_LABEL_CHARS
+    {
+        return Err(Error::InvalidCrossLink(format!(
+            "label is too long ({} characters; maximum {MAX_LINK_LABEL_CHARS})",
+            value.chars().count()
+        )));
+    }
+    Ok(trimmed.map(str::to_owned))
 }
 
 /// A reference attached to the map: a URL or a local file (PDF, image, …).
@@ -350,7 +376,7 @@ pub struct MindMap {
     /// Unix timestamp in milliseconds.
     pub modified_at: u64,
     pub root: Node,
-    /// Reserved for future cross-branch links.
+    /// Cross-links between branches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
     /// Sources attached to the map (URLs or local files).
@@ -562,6 +588,63 @@ impl MindMap {
         Ok(())
     }
 
+    /// Returns the cross-link connecting `a` and `b` in either direction.
+    #[must_use]
+    pub fn find_cross_link(&self, a: &str, b: &str) -> Option<&Link> {
+        self.links.iter().find(|link| link_matches(link, a, b))
+    }
+
+    /// Adds a cross-link between two existing, distinct nodes.
+    pub fn add_cross_link(&mut self, from: &str, to: &str, label: Option<&str>) -> Result<()> {
+        if from == to {
+            return Err(Error::InvalidCrossLink(
+                "a node cannot link to itself".to_owned(),
+            ));
+        }
+        if self.find(from).is_none() || self.find(to).is_none() {
+            return Err(Error::InvalidLink(from.to_owned(), to.to_owned()));
+        }
+        if self.links.len() >= MAX_LINKS {
+            return Err(Error::InvalidCrossLink(format!(
+                "too many links (maximum {MAX_LINKS})"
+            )));
+        }
+        if self.find_cross_link(from, to).is_some() {
+            return Err(Error::InvalidCrossLink(format!(
+                "a link between {from} and {to} already exists"
+            )));
+        }
+        let label = normalize_cross_link_label(label)?;
+        self.links.push(Link {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            label,
+        });
+        Ok(())
+    }
+
+    /// Removes the cross-link between `a` and `b` in either direction.
+    pub fn remove_cross_link(&mut self, a: &str, b: &str) -> Result<Link> {
+        let index = self
+            .links
+            .iter()
+            .position(|link| link_matches(link, a, b))
+            .ok_or_else(|| Error::Parse("cross-link not found".to_owned()))?;
+        Ok(self.links.remove(index))
+    }
+
+    /// Sets or clears the label of an existing cross-link.
+    pub fn set_cross_link_label(&mut self, a: &str, b: &str, label: Option<&str>) -> Result<()> {
+        let label = normalize_cross_link_label(label)?;
+        let link = self
+            .links
+            .iter_mut()
+            .find(|link| link_matches(link, a, b))
+            .ok_or_else(|| Error::Parse("cross-link not found".to_owned()))?;
+        link.label = label;
+        Ok(())
+    }
+
     /// Sets or clears the accent color.
     pub fn set_color(&mut self, id: &str, color: Option<&str>) -> Result<()> {
         if let Some(color) = color
@@ -680,9 +763,41 @@ impl MindMap {
 
         let mut seen = HashSet::new();
         validate_node(&self.root, &mut seen)?;
+        if self.links.len() > MAX_LINKS {
+            return Err(Error::InvalidCrossLink(format!(
+                "too many links ({}; maximum {MAX_LINKS})",
+                self.links.len()
+            )));
+        }
+        let mut pairs = HashSet::new();
         for link in &self.links {
             if !seen.contains(link.from.as_str()) || !seen.contains(link.to.as_str()) {
                 return Err(Error::InvalidLink(link.from.clone(), link.to.clone()));
+            }
+            if link.from == link.to {
+                return Err(Error::InvalidCrossLink(format!(
+                    "node {:?} cannot link to itself",
+                    link.from
+                )));
+            }
+            if let Some(label) = &link.label
+                && label.chars().count() > MAX_LINK_LABEL_CHARS
+            {
+                return Err(Error::InvalidCrossLink(format!(
+                    "label is too long ({} characters; maximum {MAX_LINK_LABEL_CHARS})",
+                    label.chars().count()
+                )));
+            }
+            let pair = if link.from < link.to {
+                (link.from.as_str(), link.to.as_str())
+            } else {
+                (link.to.as_str(), link.from.as_str())
+            };
+            if !pairs.insert(pair) {
+                return Err(Error::InvalidCrossLink(format!(
+                    "duplicate link between {:?} and {:?}",
+                    link.from, link.to
+                )));
             }
         }
         validate_sources(&self.sources)?;
@@ -1299,6 +1414,65 @@ mod tests {
         assert!(matches!(map.validate(), Err(Error::InvalidLink(_, _))));
         map.links.clear();
         assert!(map.validate().is_ok());
+    }
+
+    #[test]
+    fn cross_links_validate_endpoints_uniqueness_and_labels() {
+        let (mut map, a, b) = map_with_children();
+        let root = map.root.id.clone();
+        map.add_cross_link(&a, &b, Some("  related  ")).unwrap();
+        assert_eq!(
+            map.find_cross_link(&b, &a).unwrap().label.as_deref(),
+            Some("related")
+        );
+        assert!(matches!(
+            map.add_cross_link(&b, &a, None),
+            Err(Error::InvalidCrossLink(_))
+        ));
+        assert!(matches!(
+            map.add_cross_link(&a, &a, None),
+            Err(Error::InvalidCrossLink(_))
+        ));
+        assert!(matches!(
+            map.add_cross_link(&a, "n_missing", None),
+            Err(Error::InvalidLink(_, _))
+        ));
+        let long_label = "x".repeat(MAX_LINK_LABEL_CHARS + 1);
+        assert!(matches!(
+            map.add_cross_link(&root, &b, Some(&long_label)),
+            Err(Error::InvalidCrossLink(_))
+        ));
+        map.set_cross_link_label(&b, &a, Some("updated")).unwrap();
+        assert_eq!(
+            map.find_cross_link(&a, &b).unwrap().label.as_deref(),
+            Some("updated")
+        );
+        map.set_cross_link_label(&b, &a, Some("   ")).unwrap();
+        assert_eq!(map.find_cross_link(&a, &b).unwrap().label, None);
+        map.validate().unwrap();
+
+        let removed = map.remove_cross_link(&b, &a).unwrap();
+        assert_eq!(removed.from, a);
+        assert!(map.remove_cross_link(&b, &a).is_err());
+
+        map.links.push(Link {
+            from: a.clone(),
+            to: b.clone(),
+            label: None,
+        });
+        map.links.push(Link {
+            from: b.clone(),
+            to: a.clone(),
+            label: None,
+        });
+        assert!(matches!(map.validate(), Err(Error::InvalidCrossLink(_))));
+        map.links.clear();
+        map.links.push(Link {
+            from: a.clone(),
+            to: a.clone(),
+            label: None,
+        });
+        assert!(matches!(map.validate(), Err(Error::InvalidCrossLink(_))));
     }
 
     #[test]

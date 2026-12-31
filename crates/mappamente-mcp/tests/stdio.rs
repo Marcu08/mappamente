@@ -165,7 +165,7 @@ fn stdio_server_lists_tools_and_runs_the_full_lifecycle() {
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
-    assert_eq!(names.len(), 10, "unexpected tools: {names:?}");
+    assert_eq!(names.len(), 13, "unexpected tools: {names:?}");
     for expected in [
         "list_maps",
         "get_map",
@@ -175,6 +175,9 @@ fn stdio_server_lists_tools_and_runs_the_full_lifecycle() {
         "update_node",
         "move_node",
         "delete_node",
+        "add_link",
+        "remove_link",
+        "set_link_label",
         "set_layout",
         "export",
     ] {
@@ -286,16 +289,67 @@ fn stdio_server_lists_tools_and_runs_the_full_lifecycle() {
     let svg = std::fs::read_to_string(directory.path().join("new-map.svg")).unwrap();
     assert!(svg.starts_with("<?xml"));
 
+    let (is_error, linked) = server.call_tool(
+        "add_link",
+        json!({
+            "map": "new-map",
+            "from_id": root_id,
+            "to_id": subtree["node_ids"][0],
+            "label": "related",
+            "expected_modified_at": layout["modified_at"],
+        }),
+    );
+    assert!(!is_error, "add_link failed: {linked}");
+    assert_eq!(linked["links"].as_array().unwrap().len(), 1);
+    assert_eq!(linked["links"][0]["label"], "related");
+
+    let (is_error, relabelled) = server.call_tool(
+        "set_link_label",
+        json!({
+            "map": "new-map",
+            "from_id": subtree["node_ids"][0],
+            "to_id": root_id,
+            "label": "",
+            "expected_modified_at": linked["modified_at"],
+        }),
+    );
+    assert!(!is_error, "set_link_label failed: {relabelled}");
+    assert!(relabelled["links"][0].get("label").is_none());
+
+    let (is_error, unlinked) = server.call_tool(
+        "remove_link",
+        json!({
+            "map": "new-map",
+            "from_id": root_id,
+            "to_id": subtree["node_ids"][0],
+            "expected_modified_at": relabelled["modified_at"],
+        }),
+    );
+    assert!(!is_error, "remove_link failed: {unlinked}");
+    assert!(unlinked["links"].as_array().unwrap().is_empty());
+
+    let (is_error, linked_again) = server.call_tool(
+        "add_link",
+        json!({
+            "map": "new-map",
+            "from_id": root_id,
+            "to_id": subtree["node_ids"][0],
+            "expected_modified_at": unlinked["modified_at"],
+        }),
+    );
+    assert!(!is_error, "add_link again failed: {linked_again}");
+
     let (is_error, deleted) = server.call_tool(
         "delete_node",
         json!({
             "map": "new-map",
             "node_id": subtree["node_ids"][0],
-            "expected_modified_at": layout["modified_at"],
+            "expected_modified_at": linked_again["modified_at"],
         }),
     );
     assert!(!is_error, "delete_node failed: {deleted}");
     assert_eq!(deleted["node_count"], 3);
+    assert!(deleted["links"].as_array().unwrap().is_empty());
 
     let (is_error, escaped) = server.call_tool("get_map", json!({ "map": "../seed.mappa" }));
     assert!(is_error);

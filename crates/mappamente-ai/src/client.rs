@@ -134,16 +134,20 @@ pub fn map_tool_schema() -> Value {
                             "type": "string",
                             "enum": [
                                 "add_node", "add_tree", "add_subtree_from_markdown",
-                                "update_node", "set_node_link", "move_node",
+                                "update_node", "set_node_link", "add_cross_link",
+                                "remove_cross_link", "set_cross_link_label", "move_node",
                                 "delete_node", "set_layout", "set_title", "set_theme"
                             ]
                         },
                         "parent_id": { "type": "string" },
                         "node_id": { "type": "string" },
+                        "from_id": { "type": "string" },
+                        "to_id": { "type": "string" },
                         "new_parent_id": { "type": "string" },
                         "text": { "type": "string" },
                         "note": { "type": "string" },
                         "link": { "type": "string" },
+                        "label": { "type": "string" },
                         "color": { "type": "string" },
                         "collapsed": { "type": "boolean" },
                         "index": { "type": "integer", "minimum": 0 },
@@ -162,7 +166,7 @@ pub fn map_tool_schema() -> Value {
     })
 }
 
-const MAP_TOOL_DESCRIPTION: &str = "Apply the requested changes to the live mind map. Return a short reply and the ordered list of map actions. Use an empty actions list for questions or when no change is needed. Prefer add_tree for a new multi-node branch; add_node with temp_id lets later actions refer to the new node. update_node changes at least one field. set_node_link accepts only http/https URLs or local paths; an empty link clears it. Colors use #RRGGBB or #RRGGBBAA. Layouts are radial, logical, tree or down. delete_node is destructive and limited to explicitly requested removals.";
+const MAP_TOOL_DESCRIPTION: &str = "Apply the requested changes to the live mind map. Return a short reply and the ordered list of map actions. Use an empty actions list for questions or when no change is needed. Prefer add_tree for a new multi-node branch; add_node with temp_id lets later actions refer to the new node. update_node changes at least one field. set_node_link attaches an external URL/local path; add_cross_link/remove_cross_link/set_cross_link_label manage connectors between two branches (labels up to 500 characters). Colors use #RRGGBB or #RRGGBBAA. Layouts are radial, logical, tree or down. delete_node is destructive and limited to explicitly requested removals.";
 
 fn openai_tools() -> Value {
     serde_json::json!([{

@@ -30,6 +30,9 @@ Actions:
 {"op":"add_subtree_from_markdown","parent_id":"<id|temp>","markdown":"- Heading\n  - Child","index":0}
 {"op":"update_node","node_id":"<id|temp>","text":"...","note":"...","color":"#RRGGBB","collapsed":true}
 {"op":"set_node_link","node_id":"<id|temp>","link":"https://example.com or local path"}
+{"op":"add_cross_link","from_id":"<id|temp>","to_id":"<id|temp>","label":"..."}
+{"op":"remove_cross_link","from_id":"<id|temp>","to_id":"<id|temp>"}
+{"op":"set_cross_link_label","from_id":"<id|temp>","to_id":"<id|temp>","label":"..."}
 {"op":"move_node","node_id":"<id|temp>","new_parent_id":"<id|temp>","index":0}
 {"op":"delete_node","node_id":"<id|temp>"}
 {"op":"set_layout","layout":"radial|logical|tree|down"}
@@ -44,7 +47,12 @@ Rules:
 - update_node: supply at least one field; an empty color string clears it.
 - set_node_link accepts only http/https URLs or local paths (no javascript:,
   mailto: or other schemes); an empty link clears it. Use it when the user asks
-  to attach, change or remove a link on a node.
+  to attach, change or remove an external URL/path on a node.
+- add_cross_link creates a labelled connector between two existing branches
+  (both ids must exist and differ; duplicates are rejected). Use it when the
+  user asks to relate or connect two nodes on the map. remove_cross_link deletes
+  that connector; set_cross_link_label changes its label (empty clears it).
+  Labels are limited to 500 characters.
 - Colors use #RRGGBB or #RRGGBBAA. Layouts are radial, logical, tree or down.
 - Attached sources are metadata only (title and URL/path); their contents are
   not available. Use titles for context but do not invent source details.

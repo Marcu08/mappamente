@@ -252,6 +252,14 @@ texts! {
     NodePanelLink: "Link", "Link";
     NodePanelLinkHint: "https://… or file path", "https://… o percorso file";
     NodePanelLinkHelp: "Opened with the default app. http/https URLs or local paths only.", "Aperto con l'app predefinita. Solo URL http/https o percorsi locali.";
+    NodePanelLinks: "Cross-links", "Collegamenti tra rami";
+    NodePanelLinksEmpty: "No cross-links for this node.", "Nessun collegamento tra rami per questo nodo.";
+    NodePanelAddLink: "Add cross-link", "Aggiungi collegamento";
+    NodePanelLinkTarget: "Choose a node…", "Scegli un nodo…";
+    NodePanelLinkLabelHint: "Label (optional)", "Etichetta (opzionale)";
+    NodePanelAddLinkButton: "Add link", "Aggiungi collegamento";
+    NodePanelNoLinkCandidates: "No other node available.", "Nessun altro nodo disponibile.";
+    NodePanelRemoveLink: "Remove cross-link", "Rimuovi collegamento";
     LinkNotFound: "Link target not found: {0}", "Destinazione del link non trovata: {0}";
     LinkOpenFailed: "Could not open the link: {0}", "Impossibile aprire il link: {0}";
 
@@ -429,6 +437,9 @@ texts! {
     AiChangeMoved: "Moved", "Spostato";
     AiChangeDeleted: "Deleted", "Eliminato";
     AiChangeGeneral: "General", "Generale";
+    AiChangeLinkAdded: "Link added", "Collegamento aggiunto";
+    AiChangeLinkRemoved: "Link removed", "Collegamento rimosso";
+    AiChangeLinkUpdated: "Link updated", "Collegamento aggiornato";
     AiChangeIn: "{0} → in {1}", "{0} → in {1}";
     AiChangeField: "{0} → {1}: {2} → {3}", "{0} → {1}: {2} → {3}";
     AiChangeMoveFromTo: "{0} → from {1}[{2}] to {3}[{4}]", "{0} → da {1}[{2}] a {3}[{4}]";

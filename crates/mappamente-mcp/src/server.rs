@@ -79,7 +79,7 @@ impl MappamenteServer {
     }
 
     #[tool(
-        description = "Return one map with its metadata and an indented outline. Every outline line starts with the node id in brackets, e.g. `- [n_ab12cd34] Root`; use those ids as node_id/parent_id in the other tools. Notes and colors appear inline when set."
+        description = "Return one map with its metadata, an indented outline and cross-links. Every outline line starts with the node id in brackets, e.g. `- [n_ab12cd34] Root`; use those ids as node_id/parent_id/from_id/to_id in the other tools. Notes and colors appear inline when set; cross-links are listed in the `links` array."
     )]
     fn get_map(
         &self,
@@ -197,6 +197,62 @@ impl MappamenteServer {
         self.respond(
             self.store
                 .delete_node(&params.map, &params.node_id, params.expected_modified_at),
+            |mutation| mutation_json(&mutation),
+        )
+    }
+
+    #[tool(
+        description = "Add a cross-link between two existing, distinct nodes. The optional label is drawn on the connector (maximum 500 characters). A duplicate link between the same pair is rejected. Pass expected_modified_at to reject concurrent edits."
+    )]
+    fn add_link(
+        &self,
+        Parameters(params): Parameters<AddLinkParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.respond(
+            self.store.add_link(
+                &params.map,
+                &params.from_id,
+                &params.to_id,
+                params.label.as_deref(),
+                params.expected_modified_at,
+            ),
+            |mutation| mutation_json(&mutation),
+        )
+    }
+
+    #[tool(
+        description = "Remove the cross-link between two nodes in either direction. Pass expected_modified_at to reject concurrent edits."
+    )]
+    fn remove_link(
+        &self,
+        Parameters(params): Parameters<RemoveLinkParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.respond(
+            self.store.remove_link(
+                &params.map,
+                &params.from_id,
+                &params.to_id,
+                params.expected_modified_at,
+            ),
+            |mutation| mutation_json(&mutation),
+        )
+    }
+
+    #[tool(
+        description = "Set or clear the label of an existing cross-link (an empty label clears it). Pass expected_modified_at to reject concurrent edits."
+    )]
+    fn set_link_label(
+        &self,
+        Parameters(params): Parameters<SetLinkLabelParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.respond(
+            self.store.set_link_label(
+                &params.map,
+                &params.from_id,
+                &params.to_id,
+                params.label.as_deref(),
+                params.expected_modified_at,
+            ),
             |mutation| mutation_json(&mutation),
         )
     }
@@ -366,6 +422,51 @@ struct DeleteNodeParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct AddLinkParams {
+    /// Map file name.
+    map: String,
+    /// First endpoint node.
+    from_id: String,
+    /// Second endpoint node.
+    to_id: String,
+    /// Optional connector label (maximum 500 characters).
+    #[serde(default)]
+    label: Option<String>,
+    /// Value of modified_at from the latest read, for optimistic concurrency.
+    #[serde(default)]
+    expected_modified_at: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct RemoveLinkParams {
+    /// Map file name.
+    map: String,
+    /// First endpoint node.
+    from_id: String,
+    /// Second endpoint node.
+    to_id: String,
+    /// Value of modified_at from the latest read, for optimistic concurrency.
+    #[serde(default)]
+    expected_modified_at: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SetLinkLabelParams {
+    /// Map file name.
+    map: String,
+    /// First endpoint node.
+    from_id: String,
+    /// Second endpoint node.
+    to_id: String,
+    /// New label; an empty string clears it.
+    #[serde(default)]
+    label: Option<String>,
+    /// Value of modified_at from the latest read, for optimistic concurrency.
+    #[serde(default)]
+    expected_modified_at: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SetLayoutParams {
     /// Map file name.
     map: String,
@@ -420,6 +521,23 @@ fn summary_json_from_map(name: &str, map: &MindMap) -> Value {
     })
 }
 
+fn links_json(map: &MindMap) -> Value {
+    Value::Array(
+        map.links
+            .iter()
+            .map(|link| {
+                let mut object = serde_json::Map::new();
+                object.insert("from".to_owned(), json!(link.from));
+                object.insert("to".to_owned(), json!(link.to));
+                if let Some(label) = &link.label {
+                    object.insert("label".to_owned(), json!(label));
+                }
+                Value::Object(object)
+            })
+            .collect(),
+    )
+}
+
 fn document_json(name: &str, map: &MindMap) -> Value {
     json!({
         "name": name,
@@ -432,6 +550,7 @@ fn document_json(name: &str, map: &MindMap) -> Value {
         "node_count": map.node_count(),
         "root_id": map.root.id,
         "outline": map.outline_with_ids(),
+        "links": links_json(map),
     })
 }
 
@@ -441,6 +560,7 @@ fn mutation_json(mutation: &Mutation) -> Value {
         "modified_at": mutation.map.modified_at,
         "node_count": mutation.map.node_count(),
         "outline": mutation.map.outline_with_ids(),
+        "links": links_json(&mutation.map),
         "node_ids": mutation.ids,
     })
 }

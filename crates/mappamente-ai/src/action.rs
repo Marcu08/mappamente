@@ -126,6 +126,36 @@ pub enum MapAction {
         link: String,
     },
 
+    /// Adds a cross-link between two branches.
+    AddCrossLink {
+        /// Existing id or a temp id created earlier in this plan.
+        from_id: String,
+        /// Existing id or a temp id created earlier in this plan.
+        to_id: String,
+        /// Optional short label.
+        #[serde(default)]
+        label: Option<String>,
+    },
+
+    /// Removes the cross-link between two branches.
+    RemoveCrossLink {
+        /// Existing id or a temp id created earlier in this plan.
+        from_id: String,
+        /// Existing id or a temp id created earlier in this plan.
+        to_id: String,
+    },
+
+    /// Sets or clears the label of an existing cross-link.
+    SetCrossLinkLabel {
+        /// Existing id or a temp id created earlier in this plan.
+        from_id: String,
+        /// Existing id or a temp id created earlier in this plan.
+        to_id: String,
+        /// New label; an empty string clears it.
+        #[serde(default)]
+        label: Option<String>,
+    },
+
     /// Changes the layout algorithm.
     SetLayout {
         /// `radial`, `logical`, `tree`, or `bilateral`.
@@ -275,7 +305,22 @@ pub enum PreviewChange {
         text: String,
         parent: String,
     },
-    /// A document-wide property: title, theme, layout, links or sources.
+    /// A cross-link between two branches added.
+    LinkAdded {
+        from: String,
+        to: String,
+        label: String,
+    },
+    /// A cross-link between two branches removed.
+    LinkRemoved { from: String, to: String },
+    /// The label of a cross-link changed.
+    LinkUpdated {
+        from: String,
+        to: String,
+        before: String,
+        after: String,
+    },
+    /// A document-wide property: title, theme, layout or sources.
     Global {
         field: String,
         before: String,
@@ -292,7 +337,9 @@ impl PreviewChange {
             Self::Updated { id, field, .. } => (1, id, field_rank(field)),
             Self::Moved { id, .. } => (2, id, 0),
             Self::Deleted { id, .. } => (3, id, 0),
-            Self::Global { field, .. } => (4, field, 0),
+            Self::LinkAdded { from, .. } | Self::LinkRemoved { from, .. } => (4, from, 0),
+            Self::LinkUpdated { from, .. } => (4, from, 1),
+            Self::Global { field, .. } => (4, field, 2),
         }
     }
 }
@@ -460,6 +507,58 @@ fn diff_maps(map: &MindMap, draft: &MindMap) -> Vec<PreviewChange> {
         }
     }
 
+    let link_key = |link: &mappamente_core::Link| {
+        if link.from <= link.to {
+            (link.from.clone(), link.to.clone())
+        } else {
+            (link.to.clone(), link.from.clone())
+        }
+    };
+    let node_text = |id: &str, snapshots: &HashMap<String, NodeSnapshot>| {
+        snapshots
+            .get(id)
+            .map(|node| node.text.clone())
+            .unwrap_or_else(|| id.to_owned())
+    };
+    let before_links: HashMap<(String, String), &mappamente_core::Link> = map
+        .links
+        .iter()
+        .map(|link| (link_key(link), link))
+        .collect();
+    let after_links: HashMap<(String, String), &mappamente_core::Link> = draft
+        .links
+        .iter()
+        .map(|link| (link_key(link), link))
+        .collect();
+    for (key, link) in &after_links {
+        let from_text = node_text(&link.from, &after);
+        let to_text = node_text(&link.to, &after);
+        match before_links.get(key) {
+            None => changes.push(PreviewChange::LinkAdded {
+                from: from_text,
+                to: to_text,
+                label: link.label.clone().unwrap_or_default(),
+            }),
+            Some(previous) if previous.label != link.label => {
+                changes.push(PreviewChange::LinkUpdated {
+                    from: from_text,
+                    to: to_text,
+                    before: previous.label.clone().unwrap_or_default(),
+                    after: link.label.clone().unwrap_or_default(),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    for (key, link) in &before_links {
+        if !after_links.contains_key(key) {
+            changes.push(PreviewChange::LinkRemoved {
+                from: node_text(&link.from, &before),
+                to: node_text(&link.to, &before),
+            });
+        }
+    }
+
     let globals = [
         ("title", map.title.clone(), draft.title.clone()),
         ("theme", map.theme.clone(), draft.theme.clone()),
@@ -467,11 +566,6 @@ fn diff_maps(map: &MindMap, draft: &MindMap) -> Vec<PreviewChange> {
             "layout",
             format!("{:?}", map.layout),
             format!("{:?}", draft.layout),
-        ),
-        (
-            "links",
-            format!("{:?}", map.links),
-            format!("{:?}", draft.links),
         ),
         (
             "sources",
@@ -766,6 +860,35 @@ fn apply_one(
             let link = if link.is_empty() { None } else { Some(link) };
             map.set_link(&id, link)?;
             summary.node_ids.push(id);
+        }
+        MapAction::AddCrossLink {
+            from_id,
+            to_id,
+            label,
+        } => {
+            let from = resolve(temps, from_id);
+            let to = resolve(temps, to_id);
+            map.add_cross_link(&from, &to, label.as_deref())?;
+            summary.node_ids.push(from);
+            summary.node_ids.push(to);
+        }
+        MapAction::RemoveCrossLink { from_id, to_id } => {
+            let from = resolve(temps, from_id);
+            let to = resolve(temps, to_id);
+            map.remove_cross_link(&from, &to)?;
+            summary.node_ids.push(from);
+            summary.node_ids.push(to);
+        }
+        MapAction::SetCrossLinkLabel {
+            from_id,
+            to_id,
+            label,
+        } => {
+            let from = resolve(temps, from_id);
+            let to = resolve(temps, to_id);
+            map.set_cross_link_label(&from, &to, label.as_deref())?;
+            summary.node_ids.push(from);
+            summary.node_ids.push(to);
         }
         MapAction::SetLayout { layout } => {
             map.set_layout(parse_layout(layout)?);
@@ -1171,9 +1294,10 @@ mod tests {
             location: "https://example.com".to_owned(),
         });
         let changes = diff_maps(&before, &after);
-        assert!(changes.iter().any(
-            |change| matches!(change, PreviewChange::Global { field, .. } if field == "links")
-        ));
+        assert!(changes.iter().any(|change| matches!(
+            change,
+            PreviewChange::LinkAdded { from, to, .. } if from == "Root" && to == "Child"
+        )));
         assert!(changes.iter().any(
             |change| matches!(change, PreviewChange::Global { field, .. } if field == "sources")
         ));
@@ -1580,6 +1704,72 @@ mod tests {
                 .is_err()
         );
         assert_eq!(map.find(&root).unwrap().link, None);
+    }
+
+    #[test]
+    fn cross_link_actions_preview_and_apply() {
+        let mut map = MindMap::new("Links", "Root");
+        let root = root_id(&map);
+        let a = map.add_child(&root, "Alpha").unwrap();
+        let b = map.add_child(&root, "Beta").unwrap();
+
+        let add = parse_plan(&format!(
+            r#"{{"reply":"linked","actions":[
+                {{"op":"add_cross_link","from_id":"{a}","to_id":"{b}","label":"related"}}
+            ]}}"#
+        ))
+        .unwrap();
+        let preview = build_preview(&map, &add).unwrap();
+        assert!(preview.changes.iter().any(|change| matches!(
+            change,
+            PreviewChange::LinkAdded { from, to, label }
+                if from == "Alpha" && to == "Beta" && label == "related"
+        )));
+        apply_actions(&mut map, &add.actions).unwrap();
+        assert_eq!(
+            map.find_cross_link(&a, &b).unwrap().label.as_deref(),
+            Some("related")
+        );
+
+        let relabel = parse_plan(&format!(
+            r#"{{"reply":"renamed","actions":[
+                {{"op":"set_cross_link_label","from_id":"{b}","to_id":"{a}","label":"stronger"}}
+            ]}}"#
+        ))
+        .unwrap();
+        let preview = build_preview(&map, &relabel).unwrap();
+        assert!(preview.changes.iter().any(|change| matches!(
+            change,
+            PreviewChange::LinkUpdated { from, to, before, after }
+                if from == "Alpha" && to == "Beta" && before == "related" && after == "stronger"
+        )));
+        apply_actions(&mut map, &relabel.actions).unwrap();
+        assert_eq!(
+            map.find_cross_link(&b, &a).unwrap().label.as_deref(),
+            Some("stronger")
+        );
+
+        let remove = parse_plan(&format!(
+            r#"{{"reply":"removed","actions":[
+                {{"op":"remove_cross_link","from_id":"{a}","to_id":"{b}"}}
+            ]}}"#
+        ))
+        .unwrap();
+        let preview = build_preview(&map, &remove).unwrap();
+        assert!(preview.changes.iter().any(|change| matches!(
+            change,
+            PreviewChange::LinkRemoved { from, to } if from == "Alpha" && to == "Beta"
+        )));
+        apply_actions(&mut map, &remove.actions).unwrap();
+        assert!(map.links.is_empty());
+
+        let self_link = parse_plan(&format!(
+            r#"{{"reply":"bad","actions":[
+                {{"op":"add_cross_link","from_id":"{a}","to_id":"{a}"}}
+            ]}}"#
+        ))
+        .unwrap();
+        assert!(build_preview(&map, &self_link).is_err());
     }
 
     #[test]

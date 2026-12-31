@@ -421,6 +421,58 @@ impl MapStore {
         })
     }
 
+    /// Adds a cross-link between two branches.
+    pub fn add_link(
+        &self,
+        name: &str,
+        from_id: &str,
+        to_id: &str,
+        label: Option<&str>,
+        expected_modified_at: Option<u64>,
+    ) -> Result<Mutation, StoreError> {
+        let from = from_id.to_owned();
+        let to = to_id.to_owned();
+        let label = label.map(str::to_owned);
+        self.mutate(name, expected_modified_at, |map| {
+            map.add_cross_link(&from, &to, label.as_deref())?;
+            Ok(vec![from.clone(), to.clone()])
+        })
+    }
+
+    /// Removes the cross-link between two branches.
+    pub fn remove_link(
+        &self,
+        name: &str,
+        from_id: &str,
+        to_id: &str,
+        expected_modified_at: Option<u64>,
+    ) -> Result<Mutation, StoreError> {
+        let from = from_id.to_owned();
+        let to = to_id.to_owned();
+        self.mutate(name, expected_modified_at, |map| {
+            map.remove_cross_link(&from, &to)?;
+            Ok(vec![from.clone(), to.clone()])
+        })
+    }
+
+    /// Changes or clears the label of an existing cross-link.
+    pub fn set_link_label(
+        &self,
+        name: &str,
+        from_id: &str,
+        to_id: &str,
+        label: Option<&str>,
+        expected_modified_at: Option<u64>,
+    ) -> Result<Mutation, StoreError> {
+        let from = from_id.to_owned();
+        let to = to_id.to_owned();
+        let label = label.map(str::to_owned);
+        self.mutate(name, expected_modified_at, |map| {
+            map.set_cross_link_label(&from, &to, label.as_deref())?;
+            Ok(vec![from.clone(), to.clone()])
+        })
+    }
+
     /// Changes the layout algorithm stored in the document.
     pub fn set_layout(
         &self,
@@ -1154,5 +1206,62 @@ mod tests {
             .map(|handle| handle.join().unwrap().unwrap())
             .collect();
         assert_eq!(results.iter().filter(|&&created| created).count(), 1);
+    }
+
+    #[test]
+    fn cross_links_add_relabel_remove_and_purge_with_deleted_nodes() {
+        let (_directory, store) = store("cross-links");
+        store.create("map", "Map", "Root", None).unwrap();
+        let (_, _, map) = store.load("map").unwrap();
+        let root = map.root.id.clone();
+        let first = store
+            .add_node("map", &root, "First", None, None)
+            .unwrap()
+            .ids[0]
+            .clone();
+        let second = store
+            .add_node("map", &root, "Second", None, None)
+            .unwrap()
+            .ids[0]
+            .clone();
+
+        let linked = store
+            .add_link("map", &first, &second, Some("related"), None)
+            .unwrap();
+        assert_eq!(linked.map.links.len(), 1);
+        assert_eq!(
+            linked
+                .map
+                .find_cross_link(&first, &second)
+                .unwrap()
+                .label
+                .as_deref(),
+            Some("related")
+        );
+        assert!(matches!(
+            store.add_link("map", &second, &first, None, None),
+            Err(StoreError::Core(CoreError::InvalidCrossLink(_)))
+        ));
+
+        let relabelled = store
+            .set_link_label("map", &second, &first, Some(""), None)
+            .unwrap();
+        assert_eq!(
+            relabelled
+                .map
+                .find_cross_link(&first, &second)
+                .unwrap()
+                .label,
+            None
+        );
+
+        let removed = store.remove_link("map", &second, &first, None).unwrap();
+        assert!(removed.map.links.is_empty());
+        assert!(store.remove_link("map", &first, &second, None).is_err());
+
+        store.add_link("map", &first, &second, None, None).unwrap();
+        let deleted = store.delete_node("map", &first, None).unwrap();
+        assert!(deleted.map.links.is_empty());
+        assert_eq!(deleted.map.node_count(), 2);
     }
 }

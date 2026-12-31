@@ -1686,7 +1686,10 @@ fn counts(preview: &PlanPreview) -> (usize, usize, usize, usize, usize) {
             PreviewChange::Updated { .. } => result.1 += 1,
             PreviewChange::Moved { .. } => result.2 += 1,
             PreviewChange::Deleted { .. } => result.3 += 1,
-            PreviewChange::Global { .. } => result.4 += 1,
+            PreviewChange::Global { .. }
+            | PreviewChange::LinkAdded { .. }
+            | PreviewChange::LinkRemoved { .. }
+            | PreviewChange::LinkUpdated { .. } => result.4 += 1,
         }
     }
     result
@@ -1734,6 +1737,34 @@ fn change_row(ui: &mut egui::Ui, change: &PreviewChange, tokens: &Tokens, lang: 
             Text::AiChangeDeleted.get(lang),
             tokens.error,
             fill(lang, Text::AiChangeDeletedItem, &[text, id]),
+        ),
+        PreviewChange::LinkAdded { from, to, label } => (
+            Text::AiChangeLinkAdded.get(lang),
+            tokens.accent,
+            if label.trim().is_empty() {
+                format!("{from} ↔ {to}")
+            } else {
+                format!("{from} ↔ {to} ({label})")
+            },
+        ),
+        PreviewChange::LinkRemoved { from, to } => (
+            Text::AiChangeLinkRemoved.get(lang),
+            tokens.warning,
+            format!("{from} ↔ {to}"),
+        ),
+        PreviewChange::LinkUpdated {
+            from,
+            to,
+            before,
+            after,
+        } => (
+            Text::AiChangeLinkUpdated.get(lang),
+            tokens.accent,
+            fill(
+                lang,
+                Text::AiChangeField,
+                &[&format!("{from} ↔ {to}"), "label", before, after],
+            ),
         ),
         PreviewChange::Global {
             field,

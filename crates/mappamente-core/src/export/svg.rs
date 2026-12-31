@@ -123,6 +123,78 @@ fn render(map: &MindMap, layout: &Layout, options: &SvgOptions) -> String {
     }
     let _ = writeln!(svg, "</g>");
 
+    // Cross-links are dashed curves with optional label pills, above tree
+    // edges and below nodes so endpoints stay readable.
+    if !map.links.is_empty() {
+        let _ = writeln!(svg, r#"<g fill="none">"#);
+        for link in &map.links {
+            let Some(from_node) = layout.get(&link.from) else {
+                continue;
+            };
+            let Some(to_node) = layout.get(&link.to) else {
+                continue;
+            };
+            if from_node.id == to_node.id {
+                continue;
+            }
+            let from = from_node.rect.edge_toward(to_node.rect.center());
+            let to = to_node.rect.edge_toward(from_node.rect.center());
+            let dx = to.x - from.x;
+            let dy = to.y - from.y;
+            let distance = (dx * dx + dy * dy).sqrt().max(1.0);
+            let (nx, ny) = (-dy / distance, dx / distance);
+            let bend = (distance * 0.16).clamp(26.0, 140.0);
+            let c1 = Point::new(
+                from.x + dx * 0.28 + nx * bend,
+                from.y + dy * 0.28 + ny * bend,
+            );
+            let c2 = Point::new(to.x - dx * 0.28 + nx * bend, to.y - dy * 0.28 + ny * bend);
+            let _ = writeln!(
+                svg,
+                r##"<path d="M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}" stroke="{}" stroke-opacity="0.8" stroke-width="2" stroke-dasharray="8 5"/>"##,
+                from.x + offset_x,
+                from.y + offset_y,
+                c1.x + offset_x,
+                c1.y + offset_y,
+                c2.x + offset_x,
+                c2.y + offset_y,
+                to.x + offset_x,
+                to.y + offset_y,
+                palette.accent,
+            );
+            if let Some(label) = link
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+            {
+                let mid_x = (from.x + 3.0 * c1.x + 3.0 * c2.x + to.x) / 8.0 + offset_x;
+                let mid_y = (from.y + 3.0 * c1.y + 3.0 * c2.y + to.y) / 8.0 + offset_y;
+                let font_size = 11.0;
+                let label_width = (label.chars().count() as f32 * font_size * 0.6 + 12.0).max(24.0);
+                let label_height = font_size + 8.0;
+                let _ = writeln!(
+                    svg,
+                    r##"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="6" fill="{}" stroke="{}" stroke-width="1"/>"##,
+                    mid_x - label_width / 2.0,
+                    mid_y - label_height / 2.0,
+                    label_width,
+                    label_height,
+                    palette.toolbar,
+                    palette.accent,
+                );
+                let _ = writeln!(
+                    svg,
+                    r#"<text x="{mid_x:.1}" y="{:.1}" text-anchor="middle" font-family="{FONT_FAMILY_STACK}" font-size="{font_size:.1}" fill="{}">{}</text>"#,
+                    mid_y + font_size * 0.35,
+                    palette.text,
+                    escape_xml(label),
+                );
+            }
+        }
+        let _ = writeln!(svg, "</g>");
+    }
+
     for node in &layout.nodes {
         let model_node = nodes_by_id.get(node.id.as_str()).copied();
         let custom_color = model_node
@@ -409,6 +481,19 @@ mod tests {
                 .count()
                 >= 301
         );
+    }
+
+    #[test]
+    fn cross_links_export_as_dashed_paths_with_labels() {
+        let mut map = MindMap::new("Links", "Root");
+        let root = map.root.id.clone();
+        let a = map.add_child(&root, "Alpha").unwrap();
+        let b = map.add_child(&root, "Beta").unwrap();
+        map.add_cross_link(&a, &b, Some("rel & <tag>")).unwrap();
+        let svg = to_svg(&map, &SvgOptions::default());
+        roxmltree::Document::parse(&svg).expect("valid SVG");
+        assert!(svg.contains(r#"stroke-dasharray="8 5""#));
+        assert!(svg.contains(">rel &amp; &lt;tag&gt;</text>"));
     }
 
     #[test]

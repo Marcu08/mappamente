@@ -317,6 +317,10 @@ struct MappamenteApp {
     settings_open: bool,
     note_edit: Option<NodeNoteEdit>,
     link_edit: Option<NodeNoteEdit>,
+    /// Cross-link editor state in the node inspector.
+    cross_link_target: Option<NodeId>,
+    cross_link_label: String,
+    cross_link_label_edits: HashMap<(NodeId, NodeId), String>,
     /// Internal subtree clipboard for copy/cut/paste in this session.
     node_clipboard: Option<Vec<Node>>,
     search_open: bool,
@@ -489,6 +493,9 @@ impl MappamenteApp {
             settings_open: false,
             note_edit: None,
             link_edit: None,
+            cross_link_target: None,
+            cross_link_label: String::new(),
+            cross_link_label_edits: HashMap::new(),
             node_clipboard: None,
             search_open: false,
             search_focus: false,
@@ -661,6 +668,9 @@ impl MappamenteApp {
                 self.branching = collect_branching(&map);
                 self.note_edit = None;
                 self.link_edit = None;
+                self.cross_link_target = None;
+                self.cross_link_label.clear();
+                self.cross_link_label_edits.clear();
                 self.select_single(map.root.id.clone());
                 self.editor = Editor::new(map);
                 self.cancel_ai_preview();
@@ -1513,6 +1523,9 @@ impl MappamenteApp {
         self.branching = collect_branching(&map);
         self.note_edit = None;
         self.link_edit = None;
+        self.cross_link_target = None;
+        self.cross_link_label.clear();
+        self.cross_link_label_edits.clear();
         self.select_single(map.root.id.clone());
         self.editor = Editor::new(map);
         self.editing = None;
@@ -1695,6 +1708,9 @@ impl MappamenteApp {
         self.branching = collect_branching(&map);
         self.note_edit = None;
         self.link_edit = None;
+        self.cross_link_target = None;
+        self.cross_link_label.clear();
+        self.cross_link_label_edits.clear();
         self.select_single(map.root.id.clone());
         self.editor = Editor::new(map);
         self.cancel_ai_preview();
@@ -1722,6 +1738,9 @@ impl MappamenteApp {
         // sync.
         self.note_edit = None;
         self.link_edit = None;
+        self.cross_link_target = None;
+        self.cross_link_label.clear();
+        self.cross_link_label_edits.clear();
         self.kind = self.editor.map().layout;
         let theme = Palette::by_name(&self.editor.map().theme).name.to_owned();
         if theme != self.theme {
@@ -2083,6 +2102,9 @@ impl MappamenteApp {
         let Some(id) = primary else {
             self.note_edit = None;
             self.link_edit = None;
+            self.cross_link_target = None;
+            self.cross_link_label.clear();
+            self.cross_link_label_edits.clear();
             ui.label(
                 RichText::new(Text::NodePanelEmpty.get(lang))
                     .size(style::FONT_SMALL)
@@ -2124,6 +2146,78 @@ impl MappamenteApp {
                 buffer: link.clone().unwrap_or_default(),
             });
         }
+        let (cross_links, link_candidates) = {
+            let map = self.map();
+            let mut cross_links: Vec<(NodeId, NodeId, NodeId, String, Option<String>)> = Vec::new();
+            for link in &map.links {
+                if link.from == id || link.to == id {
+                    let other = if link.from == id {
+                        link.to.clone()
+                    } else {
+                        link.from.clone()
+                    };
+                    let other_text = map
+                        .find(&other)
+                        .map(|node| node.text.replace(['\n', '\r'], " "))
+                        .unwrap_or_else(|| other.clone());
+                    cross_links.push((
+                        link.from.clone(),
+                        link.to.clone(),
+                        other,
+                        other_text,
+                        link.label.clone(),
+                    ));
+                }
+            }
+            let linked_others: HashSet<&str> = cross_links
+                .iter()
+                .map(|(_, _, other, _, _)| other.as_str())
+                .collect();
+            let mut candidates: Vec<(NodeId, String)> = Vec::new();
+            let mut stack: Vec<(&Node, usize)> = vec![(&map.root, 0)];
+            while let Some((node, depth)) = stack.pop() {
+                if node.id != id && !linked_others.contains(node.id.as_str()) {
+                    let mut label: String = node
+                        .text
+                        .chars()
+                        .map(|ch| if matches!(ch, '\n' | '\r') { ' ' } else { ch })
+                        .take(48)
+                        .collect();
+                    if node.text.chars().count() > 48 {
+                        label.push('…');
+                    }
+                    if label.trim().is_empty() {
+                        label = Text::UntitledNode.get(lang).to_owned();
+                    }
+                    candidates.push((
+                        node.id.clone(),
+                        format!("{}{}", "  ".repeat(depth.min(8)), label),
+                    ));
+                }
+                stack.extend(node.children.iter().rev().map(|child| (child, depth + 1)));
+            }
+            (cross_links, candidates)
+        };
+        for (from, to, _, _, label) in &cross_links {
+            self.cross_link_label_edits
+                .entry((from.clone(), to.clone()))
+                .or_insert_with(|| label.clone().unwrap_or_default());
+        }
+        self.cross_link_label_edits.retain(|(from, to), _| {
+            cross_links
+                .iter()
+                .any(|(link_from, link_to, _, _, _)| link_from == from && link_to == to)
+        });
+        if let Some(target) = &self.cross_link_target
+            && !link_candidates
+                .iter()
+                .any(|(candidate, _)| candidate == target)
+        {
+            self.cross_link_target = None;
+        }
+        let mut cross_link_buffers = std::mem::take(&mut self.cross_link_label_edits);
+        let mut cross_link_target = self.cross_link_target.clone();
+        let mut cross_link_label_input = self.cross_link_label.clone();
         let auto_selected = stored_colors.iter().all(Option::is_none);
         let link_buffer_present = self
             .link_edit
@@ -2136,6 +2230,9 @@ impl MappamenteApp {
         let mut clear_link = false;
         let mut chosen_color: Option<Option<String>> = None;
         let mut toggle_collapsed = false;
+        let mut add_cross_link: Option<(NodeId, String)> = None;
+        let mut remove_cross_link: Option<(NodeId, NodeId)> = None;
+        let mut relabel_cross_link: Option<(NodeId, NodeId, String)> = None;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -2227,6 +2324,102 @@ impl MappamenteApp {
                         .color(tokens.text_faint),
                 );
 
+                node_panel_heading(ui, &tokens, Text::NodePanelLinks.get(lang));
+                if cross_links.is_empty() {
+                    ui.label(
+                        RichText::new(Text::NodePanelLinksEmpty.get(lang))
+                            .size(style::FONT_SMALL)
+                            .color(tokens.text_faint),
+                    );
+                } else {
+                    for (from, to, _, other_text, _) in &cross_links {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("↔ {other_text}"))
+                                    .size(style::FONT_SMALL)
+                                    .color(tokens.text),
+                            );
+                            if ui
+                                .small_button("×")
+                                .on_hover_text(Text::NodePanelRemoveLink.get(lang))
+                                .clicked()
+                            {
+                                remove_cross_link = Some((from.clone(), to.clone()));
+                            }
+                        });
+                        if let Some(buffer) =
+                            cross_link_buffers.get_mut(&(from.clone(), to.clone()))
+                        {
+                            let response = ui.add(
+                                egui::TextEdit::singleline(buffer)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(Text::NodePanelLinkLabelHint.get(lang)),
+                            );
+                            let enter = response.has_focus()
+                                && ui.input(|input| input.key_pressed(Key::Enter));
+                            if enter || response.lost_focus() {
+                                relabel_cross_link =
+                                    Some((from.clone(), to.clone(), buffer.clone()));
+                            }
+                        }
+                    }
+                }
+
+                node_panel_heading(ui, &tokens, Text::NodePanelAddLink.get(lang));
+                if link_candidates.is_empty() {
+                    ui.label(
+                        RichText::new(Text::NodePanelNoLinkCandidates.get(lang))
+                            .size(style::FONT_SMALL)
+                            .color(tokens.text_faint),
+                    );
+                } else {
+                    let selected_text = cross_link_target
+                        .as_ref()
+                        .and_then(|target| {
+                            link_candidates
+                                .iter()
+                                .find(|(candidate, _)| candidate == target)
+                                .map(|(_, label)| label.clone())
+                        })
+                        .unwrap_or_else(|| Text::NodePanelLinkTarget.get(lang).to_owned());
+                    egui::ComboBox::from_id_salt("cross_link_target")
+                        .selected_text(selected_text)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(220.0)
+                                .show(ui, |ui| {
+                                    for (candidate, label) in &link_candidates {
+                                        ui.selectable_value(
+                                            &mut cross_link_target,
+                                            Some(candidate.clone()),
+                                            label,
+                                        );
+                                    }
+                                });
+                        });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut cross_link_label_input)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(Text::NodePanelLinkLabelHint.get(lang)),
+                    );
+                    let can_add = cross_link_target.as_ref().is_some_and(|target| {
+                        link_candidates
+                            .iter()
+                            .any(|(candidate, _)| candidate == target)
+                    });
+                    if ui
+                        .add_enabled(
+                            can_add,
+                            egui::Button::new(Text::NodePanelAddLinkButton.get(lang)),
+                        )
+                        .clicked()
+                        && let Some(target) = cross_link_target.clone()
+                    {
+                        add_cross_link = Some((target, cross_link_label_input.clone()));
+                    }
+                }
+
                 node_panel_heading(ui, &tokens, Text::NodePanelColor.get(lang));
                 if multi {
                     ui.label(
@@ -2288,6 +2481,10 @@ impl MappamenteApp {
                 );
             });
 
+        self.cross_link_label_edits = cross_link_buffers;
+        self.cross_link_target = cross_link_target;
+        self.cross_link_label = cross_link_label_input;
+
         if note_changed {
             let edited = self
                 .note_edit
@@ -2327,6 +2524,38 @@ impl MappamenteApp {
         }
         if open_link && link_ready {
             self.open_node_link(&id);
+        }
+        if let Some((from, to, label)) = relabel_cross_link {
+            let trimmed = label.trim().to_owned();
+            let current = self
+                .map()
+                .find_cross_link(&from, &to)
+                .and_then(|link| link.label.clone())
+                .unwrap_or_default();
+            if trimmed != current {
+                let value = (!trimmed.is_empty()).then_some(trimmed.as_str());
+                let _ = self.apply("Etichetta collegamento", |map| {
+                    map.set_cross_link_label(&from, &to, value)
+                });
+            }
+        }
+        if let Some((from, to)) = remove_cross_link {
+            let _ = self.apply("Rimuovi collegamento", |map| {
+                map.remove_cross_link(&from, &to).map(|_| ())
+            });
+        }
+        if let Some((target, label)) = add_cross_link {
+            let trimmed = label.trim().to_owned();
+            let value = (!trimmed.is_empty()).then_some(trimmed.as_str());
+            if self
+                .apply("Aggiungi collegamento", |map| {
+                    map.add_cross_link(&id, &target, value)
+                })
+                .is_some()
+            {
+                self.cross_link_target = None;
+                self.cross_link_label.clear();
+            }
         }
         if let Some(color) = chosen_color {
             self.set_nodes_color(&selected_ids, color.as_deref());
@@ -4516,6 +4745,7 @@ impl MappamenteApp {
 
             self.paint_grid(&painter, viewport);
             self.paint_edges(&painter, viewport);
+            self.paint_cross_links(&painter, viewport);
             self.paint_nodes(ui.ctx(), &painter, viewport, now, pointer);
             self.paint_drop_indicator(&painter, viewport, pointer);
             self.show_editor(ui, viewport);
@@ -4818,6 +5048,129 @@ impl MappamenteApp {
                     Stroke::new(width, color),
                 ),
             ));
+        }
+    }
+
+    /// Paints cross-branch links as dashed curves with optional label pills.
+    fn paint_cross_links(&self, painter: &egui::Painter, viewport: egui::Rect) {
+        let map = self.map();
+        if map.links.is_empty() {
+            return;
+        }
+        let zoom = self.zoom.clamp(0.55, 1.8);
+        let color = style::with_alpha(self.tokens.accent, 205);
+        let width = 1.7 * zoom;
+        let dash = 8.0 * zoom.clamp(0.8, 1.2);
+        let gap = 5.0 * zoom.clamp(0.8, 1.2);
+        for link in &map.links {
+            let Some(from) = self.layout.get(&link.from) else {
+                continue;
+            };
+            let Some(to) = self.layout.get(&link.to) else {
+                continue;
+            };
+            if from.id == to.id {
+                continue;
+            }
+            let from_world = from.rect.edge_toward(to.rect.center());
+            let to_world = to.rect.edge_toward(from.rect.center());
+            let dx = to_world.x - from_world.x;
+            let dy = to_world.y - from_world.y;
+            let distance = (dx * dx + dy * dy).sqrt().max(1.0);
+            let (nx, ny) = (-dy / distance, dx / distance);
+            let bend = (distance * 0.16).clamp(26.0, 140.0);
+            let control_a = mappamente_core::Point::new(
+                from_world.x + dx * 0.28 + nx * bend,
+                from_world.y + dy * 0.28 + ny * bend,
+            );
+            let control_b = mappamente_core::Point::new(
+                to_world.x - dx * 0.28 + nx * bend,
+                to_world.y - dy * 0.28 + ny * bend,
+            );
+            let p0 = self.to_screen(from_world, viewport);
+            let p1 = self.to_screen(control_a, viewport);
+            let p2 = self.to_screen(control_b, viewport);
+            let p3 = self.to_screen(to_world, viewport);
+            if !egui::Rect::from_two_pos(p0, p3)
+                .expand(220.0)
+                .intersects(viewport)
+                || p0.distance(p3) < 0.5
+            {
+                continue;
+            }
+            let steps = 40usize;
+            let mut points = Vec::with_capacity(steps + 1);
+            for step in 0..=steps {
+                let t = step as f32 / steps as f32;
+                let u = 1.0 - t;
+                let x = u * u * u * p0.x
+                    + 3.0 * u * u * t * p1.x
+                    + 3.0 * u * t * t * p2.x
+                    + t * t * t * p3.x;
+                let y = u * u * u * p0.y
+                    + 3.0 * u * u * t * p1.y
+                    + 3.0 * u * t * t * p2.y
+                    + t * t * t * p3.y;
+                points.push(egui::pos2(x, y));
+            }
+            let mut drawing = true;
+            let mut remaining = dash;
+            for pair in points.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let length = a.distance(b);
+                if length <= f32::EPSILON {
+                    continue;
+                }
+                let mut consumed = 0.0;
+                while consumed < length - 0.001 {
+                    let step = remaining.min(length - consumed);
+                    let t0 = consumed / length;
+                    let t1 = (consumed + step) / length;
+                    let s0 = egui::pos2(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0);
+                    let s1 = egui::pos2(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1);
+                    if drawing {
+                        painter.line_segment([s0, s1], Stroke::new(width, color));
+                    }
+                    consumed += step;
+                    remaining -= step;
+                    if remaining <= 0.001 {
+                        drawing = !drawing;
+                        remaining = if drawing { dash } else { gap };
+                    }
+                }
+            }
+            if let Some(label) = link
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+            {
+                let mid = egui::pos2(
+                    (p0.x + 3.0 * p1.x + 3.0 * p2.x + p3.x) / 8.0,
+                    (p0.y + 3.0 * p1.y + 3.0 * p2.y + p3.y) / 8.0,
+                );
+                let size = (style::FONT_SMALL * zoom.clamp(0.75, 1.5)).max(9.0);
+                let galley = painter.layout_no_wrap(
+                    label.to_owned(),
+                    FontId::proportional(size),
+                    self.tokens.text,
+                );
+                let rect = egui::Rect::from_center_size(mid, galley.size() + egui::vec2(12.0, 4.0));
+                if rect.intersects(viewport) {
+                    painter.rect_filled(rect, CornerRadius::same(6), self.tokens.surface);
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0, self.tokens.accent),
+                        StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        rect.center() - galley.size() / 2.0,
+                        galley,
+                        self.tokens.text,
+                    );
+                }
+            }
         }
     }
 
@@ -6293,6 +6646,81 @@ mod tests {
         });
         output.textures_delta.clear();
         assert!(app.note_edit.is_none());
+    }
+
+    #[test]
+    fn cross_links_edit_render_and_validate_through_the_app() {
+        let mut app = MappamenteApp::new(None, Some("dark".to_owned()), test_config());
+        app.new_map();
+        let root = app.map().root.id.clone();
+        let first = app
+            .apply("first", |map| map.add_child(&root, "First"))
+            .unwrap();
+        let second = app
+            .apply("second", |map| map.add_child(&root, "Second"))
+            .unwrap();
+        app.apply("link", |map| {
+            map.add_cross_link(&root, &second, Some("related"))
+        });
+        assert_eq!(
+            app.map()
+                .find_cross_link(&root, &second)
+                .unwrap()
+                .label
+                .as_deref(),
+            Some("related")
+        );
+        assert!(
+            app.apply("dup", |map| map.add_cross_link(&second, &root, None))
+                .is_none()
+        );
+
+        app.select_single(root.clone());
+        app.node_panel_open = true;
+        let context = egui::Context::default();
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 600.0),
+            )),
+            max_texture_side: Some(8192),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut output = context.run_ui(raw(), |ui| {
+                egui::Panel::left("test_cross_link_panel")
+                    .resizable(false)
+                    .default_size(NODE_PANEL_WIDTH)
+                    .show(ui, |ui| app.node_panel(ui));
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(
+            app.cross_link_label_edits
+                .get(&(root.clone(), second.clone()))
+                .map(String::as_str),
+            Some("related")
+        );
+
+        app.apply("relabel", |map| {
+            map.set_cross_link_label(&root, &second, Some("  "))
+        });
+        assert_eq!(
+            app.map().find_cross_link(&root, &second).unwrap().label,
+            None
+        );
+        app.apply("remove", |map| {
+            map.remove_cross_link(&root, &second).map(|_| ())
+        });
+        assert!(app.map().links.is_empty());
+        // The panel must also render after links disappeared.
+        let mut output = context.run_ui(raw(), |ui| {
+            egui::Panel::left("test_cross_link_panel").show(ui, |ui| app.node_panel(ui));
+        });
+        output.textures_delta.clear();
+        assert!(!app.map().links.iter().any(|link| {
+            link.from == first || link.to == first || link.from == second || link.to == second
+        }));
     }
 
     #[test]

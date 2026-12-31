@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::Url;
@@ -232,36 +233,61 @@ impl ProviderClient {
         request: &ChatRequest,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<ChatResponse> {
+        let cancel = AtomicBool::new(false);
+        self.send_streaming_cancellable(request, &cancel, on_delta)
+    }
+
+    /// Like [`Self::send_streaming`], but stops as soon as `cancel` is set.
+    ///
+    /// Cancellation is observed between response reads and SSE events, so the
+    /// caller can abandon a slow stream without waiting for the final plan.
+    pub fn send_streaming_cancellable(
+        &self,
+        request: &ChatRequest,
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<ChatResponse> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AiError::Cancelled);
+        }
         let endpoint = endpoint(&request.settings)?;
         match request.settings.protocol {
             Protocol::OpenAiCompatible => {
                 let response = self.send_openai_streaming(endpoint, request)?;
-                let status = response.status();
-                if !status.is_success() {
-                    let body = read_response_body(response)?;
-                    return Err(status_error(&request.settings, status.as_u16(), &body));
-                }
-                if is_event_stream(&response) {
-                    stream_openai(response, on_delta)
-                } else {
-                    parse_openai(&read_response_body(response)?)
-                }
+                finish_stream(
+                    response,
+                    &request.settings,
+                    cancel,
+                    on_delta,
+                    stream_openai,
+                    parse_openai,
+                )
             }
             Protocol::Anthropic => {
                 let response = self.send_anthropic_streaming(endpoint, request)?;
-                let status = response.status();
-                if !status.is_success() {
-                    let body = read_response_body(response)?;
-                    return Err(status_error(&request.settings, status.as_u16(), &body));
-                }
-                if is_event_stream(&response) {
-                    stream_anthropic(response, on_delta)
-                } else {
-                    parse_anthropic(&read_response_body(response)?)
-                }
+                finish_stream(
+                    response,
+                    &request.settings,
+                    cancel,
+                    on_delta,
+                    stream_anthropic,
+                    parse_anthropic,
+                )
             }
             Protocol::OpenCodeServer => {
-                let response = self.send(request)?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(AiError::Cancelled);
+                }
+                let response = self.send_opencode(endpoint, request)?;
+                let status = response.status();
+                let body = read_response_body_with_cancel(response, Some(cancel))?;
+                if !status.is_success() {
+                    return Err(status_error(&request.settings, status.as_u16(), &body));
+                }
+                let response = parse_opencode(&body)?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(AiError::Cancelled);
+                }
                 on_delta(&response.text);
                 Ok(response)
             }
@@ -929,7 +955,36 @@ fn is_event_stream(response: &Response) -> bool {
         .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"))
 }
 
-fn bounded_lines(response: Response) -> Result<impl Iterator<Item = Result<String>>> {
+type StreamParser = fn(Response, &AtomicBool, &mut dyn FnMut(&str)) -> Result<ChatResponse>;
+
+fn finish_stream(
+    response: Response,
+    settings: &ProviderSettings,
+    cancel: &AtomicBool,
+    on_delta: &mut dyn FnMut(&str),
+    stream: StreamParser,
+    parse: fn(&str) -> Result<ChatResponse>,
+) -> Result<ChatResponse> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AiError::Cancelled);
+    }
+    let status = response.status();
+    if !status.is_success() {
+        let body = read_response_body_with_cancel(response, Some(cancel))?;
+        return Err(status_error(settings, status.as_u16(), &body));
+    }
+    if is_event_stream(&response) {
+        stream(response, cancel, on_delta)
+    } else {
+        let body = read_response_body_with_cancel(response, Some(cancel))?;
+        parse(&body)
+    }
+}
+
+fn bounded_lines(
+    response: Response,
+    cancel: &AtomicBool,
+) -> Result<impl Iterator<Item = Result<String>>> {
     if let Some(length) = response.content_length()
         && length > MAX_RESPONSE_BYTES as u64
     {
@@ -939,6 +994,9 @@ fn bounded_lines(response: Response) -> Result<impl Iterator<Item = Result<Strin
     }
     let mut reader = BufReader::new(response.take((MAX_RESPONSE_BYTES + 1) as u64));
     Ok(std::iter::from_fn(move || {
+        if cancel.load(Ordering::Relaxed) {
+            return Some(Err(AiError::Cancelled));
+        }
         let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) => None,
@@ -953,12 +1011,16 @@ struct ToolCallAccum {
     arguments: String,
 }
 
-fn stream_openai(response: Response, on_delta: &mut dyn FnMut(&str)) -> Result<ChatResponse> {
+fn stream_openai(
+    response: Response,
+    cancel: &AtomicBool,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<ChatResponse> {
     let mut total = 0usize;
     let mut text = String::new();
     let mut usage = TokenUsage::default();
     let mut calls: BTreeMap<usize, ToolCallAccum> = BTreeMap::new();
-    for line in bounded_lines(response)? {
+    for line in bounded_lines(response, cancel)? {
         let line = line?;
         total += line.len();
         if total > MAX_RESPONSE_BYTES {
@@ -1041,12 +1103,16 @@ struct AnthropicBlock {
     start_input: Option<String>,
 }
 
-fn stream_anthropic(response: Response, on_delta: &mut dyn FnMut(&str)) -> Result<ChatResponse> {
+fn stream_anthropic(
+    response: Response,
+    cancel: &AtomicBool,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<ChatResponse> {
     let mut total = 0usize;
     let mut text = String::new();
     let mut usage = TokenUsage::default();
     let mut blocks: BTreeMap<usize, AnthropicBlock> = BTreeMap::new();
-    for line in bounded_lines(response)? {
+    for line in bounded_lines(response, cancel)? {
         let line = line?;
         total += line.len();
         if total > MAX_RESPONSE_BYTES {
@@ -1186,6 +1252,13 @@ fn stream_anthropic(response: Response, on_delta: &mut dyn FnMut(&str)) -> Resul
 /// false header is still bounded by the `Take` reader, which stops after one
 /// byte past the limit instead of buffering an arbitrary body.
 fn read_response_body(response: Response) -> Result<String> {
+    read_response_body_with_cancel(response, None)
+}
+
+fn read_response_body_with_cancel(
+    response: Response,
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
     if let Some(length) = response.content_length()
         && length > MAX_RESPONSE_BYTES as u64
     {
@@ -1199,13 +1272,23 @@ fn read_response_body(response: Response) -> Result<String> {
         .min(MAX_RESPONSE_BYTES as u64) as usize;
     let mut body = Vec::with_capacity(capacity);
     let mut limited = response.take((MAX_RESPONSE_BYTES + 1) as u64);
-    limited
-        .read_to_end(&mut body)
-        .map_err(|error| AiError::Network(error.to_string()))?;
-    if body.len() > MAX_RESPONSE_BYTES {
-        return Err(AiError::ResponseTooLarge {
-            limit: MAX_RESPONSE_BYTES,
-        });
+    let mut buffer = [0u8; 8192];
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(AiError::Cancelled);
+        }
+        let read = limited
+            .read(&mut buffer)
+            .map_err(|error| AiError::Network(error.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&buffer[..read]);
+        if body.len() > MAX_RESPONSE_BYTES {
+            return Err(AiError::ResponseTooLarge {
+                limit: MAX_RESPONSE_BYTES,
+            });
+        }
     }
     String::from_utf8(body)
         .map_err(|_| AiError::InvalidResponse("the AI response is not valid UTF-8".to_owned()))
@@ -1595,6 +1678,67 @@ mod tests {
         assert_eq!(response.text, r#"{"reply":"made","actions":[]}"#);
         assert_eq!(deltas.concat(), response.text);
         assert_eq!(server.join().unwrap()["stream"], true);
+    }
+
+    #[test]
+    fn streaming_can_be_cancelled_before_and_during_a_response() {
+        let request = request_for("http://127.0.0.1:9/v1", "openai");
+        let cancelled = AtomicBool::new(true);
+        let error = ProviderClient::new()
+            .unwrap()
+            .send_streaming_cancellable(&request, &cancelled, &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(error, AiError::Cancelled));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut length = 0usize;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            write!(
+                stream,
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"hel\"}}}}]}}\n\n"
+            )
+            .unwrap();
+            stream.flush().unwrap();
+            thread::sleep(Duration::from_millis(250));
+            let _ = stream.write_all(b"data: [DONE]\n\n");
+        });
+        let request = request_for(&format!("http://{address}/v1"), "openai");
+        let cancelled = AtomicBool::new(false);
+        let mut deltas = Vec::new();
+        let error = ProviderClient::new()
+            .unwrap()
+            .send_streaming_cancellable(&request, &cancelled, &mut |delta| {
+                deltas.push(delta.to_owned());
+                cancelled.store(true, Ordering::Relaxed);
+            })
+            .unwrap_err();
+        assert!(matches!(error, AiError::Cancelled));
+        assert_eq!(deltas, ["hel"]);
+        server.join().unwrap();
     }
 
     #[test]

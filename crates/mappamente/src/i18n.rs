@@ -398,6 +398,9 @@ texts! {
     AiKeyNotNeeded: "No key needed for this provider.", "Nessuna chiave necessaria per questo provider.";
     AiPrivacy: "The current map is sent to the selected provider. Keys are never written to .mappa files.", "La mappa corrente viene inviata al provider scelto. Le chiavi non vengono scritte nei file .mappa.";
     AiWaiting: "Waiting for the provider.", "In attesa del provider.";
+    AiCancel: "Cancel", "Annulla";
+    AiRetry: "Retry", "Riprova";
+    AiCancelled: "Request cancelled.", "Richiesta annullata.";
     AiPreviewEdits: "Proposed changes preview", "Anteprima modifiche proposte";
     AiPreviewNew: "New document preview", "Anteprima nuovo documento";
     AiPreviewReplace: "Document replacement preview", "Anteprima sostituzione documento";

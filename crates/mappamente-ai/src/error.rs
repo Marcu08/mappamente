@@ -65,6 +65,10 @@ pub enum AiError {
     /// An action was structurally valid but could not be applied.
     #[error("invalid AI action: {0}")]
     InvalidAction(String),
+
+    /// The user cancelled the request while it was in flight.
+    #[error("the request was cancelled")]
+    Cancelled,
 }
 
 #[cfg(test)]

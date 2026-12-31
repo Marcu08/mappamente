@@ -462,6 +462,7 @@ impl MappamenteApp {
         let linked = collect_linked(&map);
         let branching = collect_branching(&map);
         let editor = Editor::new(map);
+        let ai = AiPanel::new_with_config(config.as_ref());
         let mut file_watcher = FileWatcher::new();
         if let Some(path) = &path {
             file_watcher.watch(path);
@@ -511,7 +512,7 @@ impl MappamenteApp {
             export_receiver: None,
             export_epoch: 0,
             notice: None,
-            ai: AiPanel::new(),
+            ai,
             ai_open: false,
             ai_width: 380.0,
             sources_open: false,

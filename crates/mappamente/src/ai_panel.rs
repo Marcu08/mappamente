@@ -5,6 +5,9 @@
 //! every turn is one undo step. Plans are simulated on a copy first: the live
 //! document changes only after the user explicitly confirms the preview.
 
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
@@ -15,7 +18,9 @@ use mappamente_ai::{
     clear_api_key, key_source, load_api_key, map_context, parse_plan, save_api_key, system_prompt,
 };
 use mappamente_core::MindMap;
+use serde::{Deserialize, Serialize};
 
+use crate::config::ConfigDir;
 use crate::i18n::{Lang, Text, fill};
 use crate::style::{self, Tokens};
 /// Bounds the user's own message so the outgoing context stays predictable.
@@ -45,6 +50,23 @@ pub(crate) enum AiMode {
 }
 
 impl AiMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Edit => "edit",
+            Self::NewDocument => "new_document",
+            Self::ReplaceDocument => "replace_document",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "edit" => Some(Self::Edit),
+            "new_document" => Some(Self::NewDocument),
+            "replace_document" => Some(Self::ReplaceDocument),
+            _ => None,
+        }
+    }
+
     fn label(self, lang: Lang) -> &'static str {
         match self {
             Self::Edit => Text::AiModeEdit.get(lang),
@@ -159,6 +181,56 @@ impl ChatEntry {
     }
 }
 
+impl EntryKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Status => "status",
+            Self::Error => "error",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "user" => Some(Self::User),
+            "assistant" => Some(Self::Assistant),
+            "status" => Some(Self::Status),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+const AI_STATE_FILE: &str = "ai.json";
+const AI_STATE_VERSION: u32 = 1;
+/// Upper bound on persisted transcript rows so the session file stays small.
+const MAX_PERSISTED_ENTRIES: usize = 200;
+
+#[derive(Serialize, Deserialize)]
+struct PersistedEntry {
+    kind: String,
+    text: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct PersistedAiState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    provider_id: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    messages: Vec<PersistedEntry>,
+}
+
 /// State of the AI side panel.
 /// Extracts a readable answer from a partially streamed JSON plan, so the
 /// user sees the reply text grow instead of raw JSON syntax.
@@ -250,14 +322,28 @@ pub(crate) struct AiPanel {
     request_mode: AiMode,
     /// Current UI language, refreshed by `ui` every frame.
     lang: Lang,
+    /// Last request text/mode, kept after failures or cancellation so the user
+    /// can retry without retyping. Cleared when a response completes.
+    retry: Option<(String, AiMode)>,
+    /// Set when the current worker request should stop at the next read.
+    cancel_flag: Option<Arc<AtomicBool>>,
+    /// User config directory for persisted AI settings/transcript.
+    config: Option<ConfigDir>,
 }
 
 impl AiPanel {
     /// Creates the panel with the first provider preset selected.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new() -> Self {
+        Self::new_with_config(None)
+    }
+
+    /// Creates the panel and restores the persisted provider/model/chat state.
+    #[must_use]
+    pub(crate) fn new_with_config(config: Option<&ConfigDir>) -> Self {
         let preset = &PRESETS[0];
-        Self {
+        let mut panel = Self {
             provider_index: 0,
             base_url: preset.base_url.to_owned(),
             model: preset.model.to_owned(),
@@ -285,6 +371,101 @@ impl AiPanel {
             request_base: None,
             request_mode: AiMode::Edit,
             lang: Lang::En,
+            retry: None,
+            cancel_flag: None,
+            config: config.cloned(),
+        };
+        if panel.config.is_some() {
+            panel.load_state();
+        }
+        panel
+    }
+
+    fn state_path(&self) -> Option<std::path::PathBuf> {
+        self.config.as_ref().map(|dir| dir.file(AI_STATE_FILE))
+    }
+
+    fn load_state(&mut self) {
+        let Some(path) = self.state_path() else {
+            return;
+        };
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(state) = serde_json::from_str::<PersistedAiState>(&text) else {
+            return;
+        };
+        if state.version != AI_STATE_VERSION {
+            return;
+        }
+        if let Some(index) = PRESETS
+            .iter()
+            .position(|preset| preset.id == state.provider_id)
+        {
+            self.provider_index = index;
+            let preset = &PRESETS[index];
+            if !state.base_url.trim().is_empty() {
+                self.base_url = state.base_url;
+            } else {
+                self.base_url = preset.base_url.to_owned();
+            }
+            if !state.model.trim().is_empty() || preset.model.is_empty() {
+                self.model = state.model;
+            } else {
+                self.model = preset.model.to_owned();
+            }
+            if !state.session_id.trim().is_empty() {
+                self.session_id = state.session_id;
+            }
+        }
+        if let Some(mode) = AiMode::parse(&state.mode) {
+            self.mode = mode;
+        }
+        let mut loaded: Vec<ChatEntry> = state
+            .messages
+            .into_iter()
+            .filter_map(|entry| {
+                let kind = EntryKind::parse(&entry.kind)?;
+                Some(ChatEntry {
+                    kind,
+                    text: entry.text,
+                })
+            })
+            .collect();
+        if !loaded.is_empty() {
+            if loaded.len() > MAX_PERSISTED_ENTRIES {
+                loaded.drain(..loaded.len() - MAX_PERSISTED_ENTRIES);
+            }
+            self.messages = loaded;
+        }
+    }
+
+    fn save_state(&self) {
+        let Some(path) = self.state_path() else {
+            return;
+        };
+        let start = self.messages.len().saturating_sub(MAX_PERSISTED_ENTRIES);
+        let messages = self.messages[start..]
+            .iter()
+            .map(|entry| PersistedEntry {
+                kind: entry.kind.as_str().to_owned(),
+                text: entry.text.clone(),
+            })
+            .collect();
+        let state = PersistedAiState {
+            version: AI_STATE_VERSION,
+            provider_id: self.preset().id.to_owned(),
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            session_id: self.session_id.clone(),
+            mode: self.mode.as_str().to_owned(),
+            messages,
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&state) {
+            let _ = fs::write(path, text);
         }
     }
 
@@ -351,6 +532,8 @@ impl AiPanel {
             &[&applied.to_string()],
         )));
         self.error = None;
+        self.retry = None;
+        self.save_state();
     }
 
     /// Reports a successfully created or replaced document.
@@ -368,6 +551,8 @@ impl AiPanel {
         self.pending = None;
         self.pending_mode = AiMode::Edit;
         self.mode = AiMode::Edit;
+        self.retry = None;
+        self.save_state();
     }
 
     /// Reports a plan that could not be applied.
@@ -378,6 +563,7 @@ impl AiPanel {
         }
         self.messages.push(ChatEntry::error(error.clone()));
         self.error = Some(error);
+        self.save_state();
     }
 
     /// Takes the pending preview out of the panel. Used by the confirm button
@@ -431,6 +617,9 @@ impl AiPanel {
     /// document changed identity or revision. A late worker result is ignored
     /// by both its generation token and its origin snapshot.
     pub(crate) fn invalidate_for_document(&mut self) {
+        if let Some(flag) = self.cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
         self.request_generation = self.request_generation.wrapping_add(1);
         self.receiver = None;
         self.busy = false;
@@ -438,7 +627,28 @@ impl AiPanel {
         self.request_origin = None;
         self.request_base = None;
         self.request_mode = self.mode;
+        self.retry = None;
         self.cancel_pending();
+    }
+
+    /// Cancels the in-flight request and ignores any late worker event.
+    pub(crate) fn cancel_request(&mut self) {
+        if !self.busy {
+            return;
+        }
+        if let Some(flag) = self.cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.request_generation = self.request_generation.wrapping_add(1);
+        self.receiver = None;
+        self.busy = false;
+        self.streaming_text.clear();
+        self.request_origin = None;
+        self.request_base = None;
+        self.error = None;
+        self.messages
+            .push(ChatEntry::status(Text::AiCancelled.get(self.lang)));
+        self.save_state();
     }
 
     /// Rejects the pending preview, recording it in the chat history.
@@ -446,6 +656,7 @@ impl AiPanel {
         self.cancel_pending();
         self.messages
             .push(ChatEntry::status(Text::AiPreviewRejected.get(self.lang)));
+        self.save_state();
     }
 
     /// Rejects a preview that no longer matches the examined document.
@@ -455,6 +666,7 @@ impl AiPanel {
         self.messages
             .push(ChatEntry::error(Text::AiPreviewStale.get(self.lang)));
         self.error = Some(Text::AiPreviewChanged.get(self.lang).to_owned());
+        self.save_state();
     }
 
     fn preset(&self) -> &'static ProviderPreset {
@@ -524,6 +736,7 @@ impl AiPanel {
             self.mode = chosen;
             // A preview belongs to the mode that created it.
             self.cancel_pending();
+            self.save_state();
         }
         ui.label(
             RichText::new(self.mode.description(lang))
@@ -535,6 +748,9 @@ impl AiPanel {
 
     fn settings(&mut self, ui: &mut egui::Ui, tokens: &Tokens) {
         let lang = self.lang;
+        let provider_before = self.provider_index;
+        let model_before = self.model.clone();
+        let base_url_before = self.base_url.clone();
         let mut load_models = false;
         let mut settings_open = self.settings_open;
         egui::Frame::default()
@@ -725,6 +941,12 @@ impl AiPanel {
                 }
             });
         self.settings_open = settings_open;
+        if provider_before != self.provider_index
+            || model_before != self.model
+            || base_url_before != self.base_url
+        {
+            self.save_state();
+        }
         if load_models {
             self.load_models(ui.ctx());
         }
@@ -804,6 +1026,7 @@ impl AiPanel {
         let action = self.preview_block(ui, tokens);
 
         if self.busy {
+            let mut cancel = false;
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(
@@ -811,7 +1034,16 @@ impl AiPanel {
                         .size(style::FONT_SMALL)
                         .color(tokens.text_muted),
                 );
+                if ui
+                    .button(RichText::new(Text::AiCancel.get(lang)).size(style::FONT_SMALL))
+                    .clicked()
+                {
+                    cancel = true;
+                }
             });
+            if cancel {
+                self.cancel_request();
+            }
         }
         action
     }
@@ -981,6 +1213,7 @@ impl AiPanel {
         }
 
         let mut send = false;
+        let mut retry = false;
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
@@ -996,6 +1229,20 @@ impl AiPanel {
                 .clicked()
             {
                 send = true;
+            }
+            if !self.busy
+                && self.retry.is_some()
+                && ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(Text::AiRetry.get(lang)).size(style::FONT_BUTTON),
+                        )
+                        .fill(tokens.surface)
+                        .stroke(Stroke::new(1.0, tokens.border)),
+                    )
+                    .clicked()
+            {
+                retry = true;
             }
             if self.busy {
                 ui.spinner();
@@ -1017,6 +1264,8 @@ impl AiPanel {
             && ui.input(|input| input.modifiers.command && input.key_pressed(Key::Enter));
         if !self.busy && (send || shortcut) && !self.input.trim().is_empty() {
             self.send(ui.ctx(), map);
+        } else if retry {
+            self.retry_last(ui.ctx(), map);
         }
     }
 
@@ -1036,8 +1285,37 @@ impl AiPanel {
             )));
             return;
         }
-
         let mode = self.mode;
+        self.start_request(ctx, map, user_text, mode, true);
+    }
+
+    /// Re-sends the last failed or cancelled request without duplicating its
+    /// user message.
+    pub(crate) fn retry_last(&mut self, ctx: &egui::Context, map: &MindMap) {
+        if self.busy {
+            return;
+        }
+        let Some((user_text, mode)) = self.retry.clone() else {
+            return;
+        };
+        while matches!(
+            self.messages.last(),
+            Some(entry) if matches!(entry.kind, EntryKind::Error | EntryKind::Status)
+        ) {
+            self.messages.pop();
+        }
+        self.mode = mode;
+        self.start_request(ctx, map, user_text, mode, false);
+    }
+
+    fn start_request(
+        &mut self,
+        ctx: &egui::Context,
+        map: &MindMap,
+        user_text: String,
+        mode: AiMode,
+        add_user_entry: bool,
+    ) {
         // New-document modes must never use the live map as scratch space.
         // They are generated against an independent blank document; the
         // preview result is the complete document that will be created.
@@ -1116,7 +1394,10 @@ impl AiPanel {
             messages,
         };
 
-        self.messages.push(ChatEntry::user(user_text));
+        if add_user_entry {
+            self.messages.push(ChatEntry::user(user_text.clone()));
+            self.retry = Some((user_text, mode));
+        }
         self.streaming_text.clear();
         self.input.clear();
         self.busy = true;
@@ -1130,13 +1411,15 @@ impl AiPanel {
         self.request_base = Some(base);
         self.request_mode = mode;
 
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(Arc::clone(&cancel));
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         let repaint = ctx.clone();
         thread::spawn(move || {
             let delta_sender = sender.clone();
             let result = ProviderClient::new().and_then(|client| {
-                client.send_streaming(&request, &mut |delta| {
+                client.send_streaming_cancellable(&request, &cancel, &mut |delta| {
                     let _ = delta_sender.send(WorkerEvent::Delta {
                         generation,
                         text: delta.to_owned(),
@@ -1146,6 +1429,7 @@ impl AiPanel {
             });
             let _ = sender.send(WorkerEvent::Finished { generation, result });
         });
+        self.save_state();
         ctx.request_repaint();
     }
 
@@ -1224,6 +1508,7 @@ impl AiPanel {
                     self.receiver = None;
                     self.busy = false;
                     self.streaming_text.clear();
+                    self.cancel_flag = None;
                     self.request_origin = None;
                     self.request_base = None;
                     self.set_error(AiError::Network(
@@ -1248,6 +1533,7 @@ impl AiPanel {
             self.receiver = None;
             self.busy = false;
             self.streaming_text.clear();
+            self.cancel_flag = None;
             self.request_origin = None;
             self.request_base = None;
             return;
@@ -1256,6 +1542,7 @@ impl AiPanel {
         self.receiver = None;
         self.busy = false;
         self.streaming_text.clear();
+        self.cancel_flag = None;
         self.request_origin = None;
         let base = self.request_base.take().unwrap_or_else(|| map.clone());
         let mode = self.request_mode;
@@ -1277,6 +1564,7 @@ impl AiPanel {
                         self.messages
                             .push(ChatEntry::status(Text::AiNoMapChanges.get(self.lang)));
                         self.error = None;
+                        self.retry = None;
                     }
                     Ok(plan) => match build_preview(&base, &plan) {
                         Ok(mut preview) => {
@@ -1294,6 +1582,7 @@ impl AiPanel {
                             )));
                             self.pending = Some(preview);
                             self.pending_mode = mode;
+                            self.retry = None;
                         }
                         Err(error) => {
                             let reply = plan.reply.trim();
@@ -1312,8 +1601,14 @@ impl AiPanel {
                     }
                 }
             }
+            Err(AiError::Cancelled) => {
+                self.messages
+                    .push(ChatEntry::status(Text::AiCancelled.get(self.lang)));
+                self.error = None;
+            }
             Err(error) => self.set_error(error),
         }
+        self.save_state();
         ctx.request_repaint();
     }
 
@@ -1354,6 +1649,7 @@ impl AiPanel {
         let message = error.to_string();
         self.error = Some(message.clone());
         self.messages.push(ChatEntry::error(message));
+        self.save_state();
     }
 
     fn reset_chat(&mut self) {
@@ -1366,7 +1662,9 @@ impl AiPanel {
             .push(ChatEntry::status(Text::AiWelcome.get(self.lang)));
         self.usage = None;
         self.error = None;
+        self.retry = None;
         self.cancel_pending();
+        self.save_state();
     }
 }
 
@@ -1652,6 +1950,9 @@ mod tests {
             request_base: None,
             request_mode: AiMode::Edit,
             lang: Lang::En,
+            retry: None,
+            cancel_flag: None,
+            config: None,
         };
         let history = panel.history();
         assert_eq!(history.len(), 2);
@@ -1869,6 +2170,9 @@ mod tests {
             request_base: None,
             request_mode: AiMode::Edit,
             lang: Lang::En,
+            retry: None,
+            cancel_flag: None,
+            config: None,
         };
         let context = egui::Context::default();
         panel.send(&context, &map);
@@ -1989,6 +2293,156 @@ mod tests {
         let (preview, mode) = panel.take_pending().unwrap();
         assert_eq!(mode, AiMode::Edit);
         assert_eq!(preview.reply, "Ciao");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn provider_settings_and_transcript_persist_without_api_keys() {
+        let directory = std::env::temp_dir().join(format!(
+            "mappamente-ai-state-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        let config = ConfigDir::new(&directory);
+        let index = PRESETS
+            .iter()
+            .position(|preset| preset.id == "ollama")
+            .unwrap();
+        let mut panel = AiPanel::new_with_config(Some(&config));
+        panel.provider_index = index;
+        panel.base_url = "http://127.0.0.1:9/v1".to_owned();
+        panel.model = "my-model".to_owned();
+        panel.session_id = "ses_saved".to_owned();
+        panel.mode = AiMode::NewDocument;
+        panel.api_key_input = "sk-secret-value".to_owned();
+        panel.messages = vec![
+            ChatEntry::user("ciao"),
+            ChatEntry::assistant("risposta"),
+            ChatEntry::status("stato"),
+        ];
+        panel.save_state();
+
+        let saved = std::fs::read_to_string(directory.join(AI_STATE_FILE)).unwrap();
+        assert!(!saved.contains("sk-secret-value"));
+        let restored = AiPanel::new_with_config(Some(&config));
+        assert_eq!(restored.preset().id, "ollama");
+        assert_eq!(restored.base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(restored.model, "my-model");
+        assert_eq!(restored.session_id, "ses_saved");
+        assert_eq!(restored.mode, AiMode::NewDocument);
+        assert_eq!(restored.messages.len(), 3);
+        assert_eq!(restored.messages[0].kind, EntryKind::User);
+        assert_eq!(restored.messages[0].text, "ciao");
+        assert_eq!(restored.messages[1].kind, EntryKind::Assistant);
+        assert_eq!(restored.messages[2].kind, EntryKind::Status);
+        assert_eq!(restored.messages[2].text, "stato");
+
+        std::fs::write(directory.join(AI_STATE_FILE), "not json").unwrap();
+        let fallback = AiPanel::new_with_config(Some(&config));
+        assert_eq!(fallback.provider_index, 0);
+        assert_eq!(fallback.messages.len(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cancel_stops_the_stream_and_retry_reuses_the_user_message() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut length = 0usize;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header == "\r\n" || header.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; length];
+                reader.read_exact(&mut body).unwrap();
+                if attempt == 0 {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    write!(
+                        stream,
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{{\\\"reply\\\":\\\"Prima\"}}}}]}}\n\n"
+                    )
+                    .unwrap();
+                    stream.flush().unwrap();
+                    thread::sleep(Duration::from_millis(250));
+                    let _ = stream.write_all(b"data: [DONE]\n\n");
+                } else {
+                    let response = json!({
+                        "choices": [{"message": {"content": json!({
+                            "reply": "Riprova ok",
+                            "actions": [{"op": "set_title", "title": "Retried"}]
+                        }).to_string()}}]
+                    })
+                    .to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response.len(),
+                        response
+                    )
+                    .unwrap();
+                    stream.flush().unwrap();
+                }
+            }
+        });
+        let mut panel = panel_with_mock(&format!("http://{address}"));
+        let map = MindMap::new("Test", "Root");
+        let context = egui::Context::default();
+        panel.send(&context, &map);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while panel.streaming_text().is_empty() {
+            panel.poll(&context, &map);
+            assert!(Instant::now() < deadline, "no streamed delta arrived");
+            thread::sleep(Duration::from_millis(10));
+        }
+        panel.cancel_request();
+        assert!(!panel.is_busy());
+        assert!(panel.retry.is_some());
+        assert!(panel.pending().is_none());
+        assert!(panel.streaming_text().is_empty());
+        assert_eq!(panel.error, None);
+        assert_eq!(
+            panel.messages.last().map(|entry| entry.text.as_str()),
+            Some("Request cancelled.")
+        );
+
+        panel.retry_last(&context, &map);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while panel.pending().is_none() {
+            panel.poll(&context, &map);
+            assert!(Instant::now() < deadline, "retry worker timed out");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let user_messages = panel
+            .messages
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::User)
+            .count();
+        assert_eq!(user_messages, 1, "retry must not duplicate the user turn");
+        let (preview, _) = panel.take_pending().unwrap();
+        assert_eq!(preview.reply, "Riprova ok");
+        assert_eq!(preview.result.title, "Retried");
         server.join().unwrap();
     }
 }

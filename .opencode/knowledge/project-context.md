@@ -46,40 +46,33 @@ docs/                          demo map, screenshots, format and CLI docs
 .github/workflows/ci.yml       fmt, clippy -D warnings, tests on 3 OSes
 ```
 
-## Status (2026-11-25) — v0.2.0
+## Status (2026-12-31) — v0.6.0
 
-Milestones 1–3, the MCP server, the AI panel, the visual redesign and the 0.2.0
-reliability work are complete in the working tree:
+Milestones 1–7 are complete:
 
 - core model, JSON, layouts, undo/redo, validation, tests;
-- Markdown outline import/export, SVG export with four themes and the shared
-  branch palette;
+- Markdown, OPML 2.0 and FreeMind `.mm` import/export, SVG/PNG/PDF/JPEG export
+  with four themes and the shared branch palette;
 - CLI `new`, `convert`, `render`, `gui`;
-- native editing canvas: inline text, add/delete, sibling ordering, drag to
-  move/reparent, undo/redo, layout/theme switching persisted, open/save/save-as,
-  drag & drop, unsaved-change guard, custom window icon;
-- redesigned chrome: semantic style tokens, floating icon toolbar, branch-aware
-  pill nodes and Bézier edges, adaptive dot grid, animated selection/fit,
-  floating status pill, system-theme default and user-local UI preferences;
-- Desktop shortcut `Mappamente.lnk` created via `scripts/install-shortcut.ps1`;
-- transactional `MindMap::edit`, `outline_with_ids`, Markdown subtree insertion,
-  JSON migration hook, 5 MiB map-file limit;
+- native editing canvas: inline text, notes/colors/links/collapse panel,
+  multi-selection, branch clipboard, drag/reparent/reorder, search, undo/redo,
+  layout/theme switching, open/save/save-as, drag & drop, unsaved-change guard;
+- UI localization (English/Italian), settings window and per-user preferences;
 - `mappamente-mcp`: stdio MCP server with ten tools, sandboxed `--dir`,
-  optimistic concurrency, advisory file locking and tool-level errors;
+  optimistic concurrency, advisory file locking, tool-level errors and export
+  to `svg`, `markdown`, `opml`, `freemind` and native `mappa`;
 - `mappamente-ai` + `ai_panel.rs`: provider presets (OpenAI, Anthropic,
-  OpenCode Console/local, OpenRouter, Groq, DeepSeek, Mistral, Gemini, xAI,
-  Ollama, LM Studio, custom), OS-keyring keys with env fallback, JSON action
-  protocol and live canvas updates in one undo step;
-- 0.2.0 reliability features: autosave, crash-recovery snapshots, GUI file
-  watching with revision-based conflict detection (Reload / Keep Local / Save As),
-  periodic revision polling, explicit `base_revision` tracking, atomic
-  compare-and-save, and cross-process advisory locking;
-- 176 tests, CI for three operating systems, dual license.
+  OpenCode Console/Go/local, OpenRouter, Groq, DeepSeek, Mistral, Gemini, xAI,
+  Ollama, LM Studio, custom), OS-keyring keys with env fallback, streaming SSE
+  responses, provider-native `apply_map_plan` tool calling with JSON-plan
+  fallback, `set_node_link` action and preview-confirmed edits;
+- reliability: autosave, crash-recovery snapshots and untitled drafts, GUI file
+  watching with revision-based conflict detection, explicit `base_revision`
+  tracking, atomic compare-and-save, advisory locking;
+- packaging and tag-driven GitHub Releases for Windows, Linux and macOS.
 
 Known architecture debt: MCP file tools and AI actions are still separate; the
 shared tool registry from D3 is pending.
-
-Next: OPML/FreeMind, PNG export and a shared tool registry.
 
 ## Commands
 

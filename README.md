@@ -7,7 +7,7 @@
 **Mind maps, charted.**
 
 [![CI](https://github.com/Marcu08/mappamente/actions/workflows/ci.yml/badge.svg)](https://github.com/Marcu08/mappamente/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.5.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.6.0-blue)](CHANGELOG.md)
 [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
@@ -26,13 +26,11 @@ name combines *mappa* (map) and *mente* (mind). It is built to stay small: a
 native window, no WebView, plain JSON files you can read and diff, and a CLI
 you can script. Editing, layout, themes and undo are local and instant.
 
-> **v0.5.0** completes the editing experience: untitled draft recovery, a node
-> inspector (notes, colors, links, folding), subtree clipboard, multi-selection,
-> drag sibling reordering, search, clickable node links and fold handles, a
-> unified settings window, an English/Italian UI, PNG export and copy-as-image.
-> It also adds Windows installer, macOS `.app`/DMG and Linux `.deb` packages,
-> plus tag-driven GitHub Releases with optional signing. The `.mappa` schema
-> stays at version 1.
+> **v0.6.0** broadens interchange and the AI panel: import/export OPML 2.0 and
+> FreeMind `.mm`, stream replies from OpenAI-compatible and Anthropic providers,
+> use provider-native tool calling for map edits, and attach, change or clear
+> node links with the assistant. Every AI change is still preview-confirmed,
+> and the `.mappa` schema stays at version 1.
 
 ## Highlights
 
@@ -41,7 +39,7 @@ you can script. Editing, layout, themes and undo are local and instant.
 | **Edit in place** | Double-click a node (or press `F2`), then type. `Tab` adds a child, `Enter` adds a sibling, `Delete` removes a branch. |
 | **Drag to organise** | Drag a branch to move it, or drop it on another node to reparent it. Drag the background to pan. |
 | **Your data** | `.mappa` is readable JSON with a schema version. Writes are atomic and validated; autosave and recovery snapshots protect recent work. |
-| **Interop, not lock-in** | Import Markdown outlines; export Markdown, standalone SVG, PNG, PDF and JPEG with four themes, or copy the map as an image. |
+| **Interop, not lock-in** | Import and export Markdown outlines, OPML 2.0 and FreeMind `.mm`; export standalone SVG, PNG, PDF and JPEG with four themes, or copy the map as an image. |
 | **Agent-ready** | A stdio MCP server exposes reading and editing to Claude Desktop, Claude Code and other MCP clients; the GUI watches and reloads external edits. |
 | **AI assistant** | A built-in panel edits the live canvas through OpenAI, Anthropic, OpenCode and other providers. Every change is previewed first; Edit turns are one undo step, while NewDocument and ReplaceDocument are explicit document-level operations. |
 | **Calm chrome** | Floating icon toolbar, branch-coloured curved connectors, adaptive dot grid and a minimal status line. Short transitions can be disabled. |
@@ -197,6 +195,10 @@ Windows installation without that runtime was not tested in this environment.
 
 # native JSON -> Markdown outline
 .\target\release\mappamente.exe convert ideas.mappa notes.md
+
+# OPML 2.0 and FreeMind .mm interchange
+.\target\release\mappamente.exe convert ideas.mappa ideas.opml
+.\target\release\mappamente.exe convert ideas.mappa ideas.mm
 
 # standalone SVG with a theme and layout override
 .\target\release\mappamente.exe render ideas.mappa ideas.svg --theme light --layout tree
@@ -357,11 +359,11 @@ The equivalent project `.mcp.json` entry is:
 | `create_map` | Create a map; never overwrites an existing file. |
 | `add_node` | Add a child below an existing node, optionally at an index. |
 | `add_subtree_from_markdown` | Parse a Markdown outline and insert its bullets as a subtree. |
-| `update_node` | Change text, note, color and/or collapsed state. |
+| `update_node` | Change text, note, link, color and/or collapsed state. |
 | `move_node` | Reparent a branch, rejecting cycles and root moves. |
 | `delete_node` | Delete a node and its whole subtree; the root is protected. |
 | `set_layout` | Set `radial`, `logical`, `tree` (bilateral) or `down` (top-down). |
-| `export` | Write `svg`, `markdown` or native `mappa` output next to the map. |
+| `export` | Write `svg`, `markdown`, `opml`, `freemind` or native `mappa` output next to the map. |
 
 Read tools return `modified_at`; pass it back as `expected_modified_at` on any
 mutation to get an `isError` result instead of overwriting a concurrent change.
@@ -410,11 +412,16 @@ The three modes have different semantics:
   dirty and autosave is suspended until you explicitly Save or Save As; an
   external change to the file is treated as a conflict.
 
-The response is applied when it is complete; there is no token-by-token
-streaming yet. A turn can add nodes and subtrees, update text/notes/colors/
-collapsed state, move or delete branches, and change layout, title or theme.
-When a document-level mode replaces the editor history, the previous document's
-undo history is no longer active.
+Responses stream incrementally: OpenAI-compatible and Anthropic providers use
+server-sent events and provider-native tool calling (`apply_map_plan`), with a
+plain JSON-plan fallback in the message content. While a turn runs, the reply
+text grows in the panel; the preview is still built only from the complete,
+validated plan. OpenCode's local server protocol falls back to a normal
+non-streaming request. A turn can add nodes and subtrees, update text, notes,
+links, colors and collapsed state, move or delete branches, and change layout,
+title or theme. `set_node_link` accepts only `http`/`https` URLs or local paths;
+an empty link removes it. When a document-level mode replaces the editor
+history, the previous document's undo history is no longer active.
 
 ### Providers
 
@@ -544,8 +551,9 @@ to launch the URL or open the local file with the system default app, and
 - **AI:** side panel with OpenAI, Anthropic, OpenCode Console/Go/local, OpenRouter,
   Groq, DeepSeek, Mistral, Gemini, xAI, Ollama, LM Studio and custom endpoints;
   OS keyring storage; preview-confirmed Edit, NewDocument and ReplaceDocument.
-- **Formats:** native `.mappa`/`.json`, Markdown outlines, SVG, PNG, PDF and JPEG with the shared
-  branch palette, plus **Copy as image** to the system clipboard. PDF uses
+- **Formats:** native `.mappa`/`.json`, Markdown outlines, OPML 2.0, FreeMind
+  `.mm`, SVG, PNG, PDF and JPEG with the shared branch palette, plus **Copy as
+  image** to the system clipboard. PDF uses
   selectable vector text and tiles large maps onto A3 pages, up to 32 pages;
   unreadable extreme geometry fails explicitly instead of producing an empty
   document. PNG and JPEG are capped at 16,384 px per side and 64,000,000 pixels
@@ -560,8 +568,8 @@ to launch the URL or open the local file with the system default app, and
 - **Engineering:** CI matrix for Linux/Windows/macOS, `clippy -D warnings`,
   rustdoc clean, dual license.
 
-Not implemented yet: collapse toggle directly on the canvas node, OPML/FreeMind
-and provider-native tool calling. See the [roadmap](#roadmap).
+Not implemented yet: cross-branch `links` connections (the field is reserved)
+and cloud sync. See the [roadmap](#roadmap).
 
 ## File format
 
@@ -591,8 +599,8 @@ Writes go to a temporary file, are synced, then renamed over the target. Read
 [docs/file-format.md](docs/file-format.md) for every field and invariant.
 
 Why JSON and not XML? Internally XML would add verbosity and parsing overhead
-without any structural benefit. XML remains an **interop** format at the edges
-(OPML and FreeMind, planned); Markdown and SVG are already implemented.
+without any structural benefit. XML remains an **interop** format at the edges:
+OPML 2.0 and FreeMind `.mm` are imported and exported, and SVG is exported.
 
 ## Architecture
 
@@ -602,13 +610,13 @@ crates/
     model.rs           document tree, IDs, validation, operations
     layout.rs          tree / radial / logical / down layouts, text wrapping
     history.rs         snapshot undo/redo, transactions, coalescing
-    io/                native JSON + Markdown, atomic writes, locking, recovery
+    io/                native JSON, Markdown, OPML and FreeMind, atomic writes, locking, recovery
     export/svg.rs      deterministic SVG renderer
     theme.rs           four shared palettes
   mappamente/          lib + two binaries
     cli.rs             new | convert | render | gui
     gui.rs             editing canvas (eframe)
-    export.rs          SVG, PNG, PDF and JPEG export pipeline
+    export.rs          SVG, PNG, PDF and JPEG pipeline, OPML and FreeMind wrappers
     file_assoc.rs      per-user .mappa association on Windows
     file_watch.rs      watches the open file for external changes
     style.rs           semantic visual tokens and egui theme
@@ -624,7 +632,7 @@ crates/
     main.rs            --dir parsing, stdio transport
   mappamente-ai/       AI provider layer (no GUI)
     provider.rs        provider presets and protocols
-    client.rs          OpenAI-compatible, Anthropic and OpenCode local clients
+    client.rs          OpenAI-compatible, Anthropic and OpenCode local clients, SSE streaming, tool calling
     action.rs          JSON edit actions and transactional application
     prompt.rs          system prompt and map context
     credential.rs      OS keyring with environment fallback
@@ -655,13 +663,13 @@ and start a fresh editor history.
 | 1 | Core model, JSON, layout, undo, CI, licenses | Done |
 | 2 | CLI, Markdown, SVG, preview window, shortcut | Done |
 | 3 | Editing canvas: inline edit, add/delete, drag/reparent, save, undo | Done |
-| 4 | OPML / FreeMind, PNG export | Partial: PNG, PDF and JPEG export are available; OPML/FreeMind planned |
+| 4 | OPML / FreeMind, PNG export | Done: OPML 2.0 and FreeMind import/export, plus PNG, PDF and JPEG export |
 | 5 | MCP server, live reload, client setup | Done |
 | 6 | AI panel with provider selection, keyring and live edits | Done |
 | 7 | Installer, file associations, packaging | Done: per-user Inno Setup installer, `.app`/DMG, `.deb`, tag-driven GitHub Releases; code signing/notarization enabled when repository secrets are set |
 
-PDF/PNG/JPEG export, per-user `.mappa` associations, installers, packages and
-tag-driven Releases are available. OPML/FreeMind remains future work.
+PDF/PNG/JPEG export, OPML 2.0 and FreeMind import/export, per-user `.mappa`
+associations, installers, packages and tag-driven Releases are available.
 
 ## Development
 

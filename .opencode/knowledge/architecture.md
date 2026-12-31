@@ -21,7 +21,12 @@
 - `io::markdown` — title + indented bullet outline; exactly one root; lossy.
   `insert_markdown_children` parses an outline, discards the parsed root when it
   has children, and inserts the remaining subtrees with fresh ids.
-  `io::load_path`/`save_path` dispatch by extension.
+- `io::opml` — OPML 2.0 export/import (`<outline text _note _link>`), iterative
+  traversal, single root or synthetic wrapper for multiple top-level outlines.
+- `io::freemind` — FreeMind `.mm` export/import (`TEXT`, `COLOR`, `FOLDED`,
+  `LINK`, `<richcontent TYPE="NOTE">`), iterative traversal.
+- `io::load_path`/`save_path` dispatch by extension; imported text formats use
+  content-hash revisions.
 - `export::svg` — standalone SVG, same layout/palettes as the GUI, escaped
   labels, shadows, wrapped text.
 - `theme` — four palettes (`dark`, `light`, `paper`, `ocean`) as hex strings,
@@ -86,13 +91,15 @@ palette and readable text contrast.
   `/chat/completions`, Anthropic `/v1/messages` and OpenCode local
   `/api/experimental/generate/text`. Validates URLs, enforces HTTPS for remote
   hosts, applies timeouts and limited redirects, parses text/usage and truncates
-  provider errors. No key is logged.
+  provider errors. Offers an `apply_map_plan` tool, parses native tool calls
+  into plans, and streams SSE deltas for OpenAI-compatible and Anthropic
+  providers. No key is logged.
 - `credential` — OS keyring (`keyring` 4.2) first, per-provider environment
   variable fallback; save/clear operations are explicit.
 - `action` — `Plan`/`MapAction` JSON protocol: add node/tree/subtree, update,
-  move, delete, layout, title, theme. `apply_actions` resolves temporary ids,
-  enforces 10k/100k limits and returns created/changed ids. Callers run it inside
-  one `Editor::apply` transaction.
+  set node link, move, delete, layout, title, theme. `apply_actions` resolves
+  temporary ids, enforces 10k/100k limits and returns created/changed ids.
+  Callers run it inside one `Editor::apply` transaction.
 - `prompt` — strict system prompt and map outline (120,000-character cap).
 
 ## GUI state and interaction

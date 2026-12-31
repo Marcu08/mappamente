@@ -17,9 +17,9 @@ less polished native text editing; acceptable for node labels.
 
 JSON maps directly to serde, has no schema boilerplate, and keeps the file
 compact. XML is not the internal model; OPML 2.0 and FreeMind import/export are
-planned because those ecosystems use it. Markdown outlines are implemented for
-AI/human interchange. Version field and unknown-field tolerance handle
-evolution.
+implemented at the edges because those ecosystems use XML. Markdown outlines
+are implemented for AI/human interchange. Version field and unknown-field
+tolerance handle evolution.
 
 ## D3 — MCP server and in-app AI share one tool layer
 

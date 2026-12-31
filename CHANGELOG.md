@@ -2,6 +2,43 @@
 
 All notable changes to Mappamente are documented here.
 
+## [0.6.0] - 2026-12-31
+
+### Added
+
+- **OPML 2.0 import/export**: maps convert to and from `<opml version="2.0">`
+  files with nested `<outline>` trees. The document title lives in
+  `<head><title>`, notes and links round-trip through `_note` and `_link`
+  attributes, a single top-level outline becomes the root, and multiple
+  top-level outlines are wrapped under a synthetic root. Available in the GUI
+  open filter and export menu, the `convert` CLI command and the MCP `export`
+  tool.
+- **FreeMind `.mm` import/export**: reads and writes `<map version="1.0.1">`
+  with `TEXT`, `COLOR`, `FOLDED` and `LINK` attributes plus
+  `<richcontent TYPE="NOTE">` notes (flattened to plain text on import).
+  Available in the GUI open filter and export menu, the `convert` CLI command
+  and the MCP `export` tool.
+- **Streaming AI responses**: OpenAI-compatible and Anthropic providers stream
+  server-sent events; the assistant panel shows the reply as it grows while
+  the preview is still built from the complete validated plan. OpenCode local
+  and servers without SSE keep the non-streaming fallback.
+- **Native AI tool calling**: OpenAI-compatible and Anthropic requests offer an
+  `apply_map_plan` tool with the full map-action schema and parse tool calls
+  back into the existing preview workflow, keeping JSON-in-content plans as a
+  fallback.
+- **AI link editing**: new `set_node_link` map action (with preview support,
+  validation and prompt instructions) lets the assistant attach, change or
+  clear node links using the same `http`/`https` or local-path rules as the
+  node panel.
+
+### Changed
+
+- Imported text formats (Markdown, OPML and FreeMind) share content-hash
+  revision tracking, skip autosave over the source file and require an explicit
+  native Save As.
+- MCP `export` accepts `opml` and `freemind` formats in addition to `svg`,
+  `markdown` and `mappa`.
+
 ## [0.5.0] - 2026-12-31
 
 ### Added

@@ -1,14 +1,11 @@
 # Known issues and limitations
 
-## Current version (0.4.0)
+## Current version (0.6.0)
 
-- Node notes, colors and the collapse flag are supported by the format and
-  core, but the canvas has no UI to edit them. Existing values are preserved.
-- No in-canvas collapse/expand toggle; collapsed branches imported from files
-  render as collapsed.
-- OPML and FreeMind are not implemented. The GUI exports SVG, PDF and JPEG;
-  PNG is not a separate export format.
-- Cross-links (`links`) are reserved and validated but never rendered.
+- Cross-branch links (`links`) are reserved and validated but never rendered.
+- Imported text formats (Markdown, OPML, FreeMind) are not autosaved over the
+  source; the user must explicitly Save As a native `.mappa` copy.
+- Manual node positions are not exported to Markdown, OPML or FreeMind.
 - Single-window only; opening a second file starts a second process.
 - External changes trigger a Reload / Keep Local / Save As dialog when local
   edits exist. "Keep Local" deliberately freezes the on-disk base revision so
@@ -28,8 +25,8 @@
   size) per call.
 - Link tools are intentionally absent. Existing `links` are preserved on save
   but are not exposed to clients.
-- MCP export supports SVG, Markdown and native JSON only; PDF/JPEG export is
-  GUI-only.
+- MCP export supports SVG, Markdown, OPML, FreeMind and native JSON; PDF, PNG
+  and JPEG export is GUI-only.
 - The trust model is local: anyone who can launch the server can edit every map
   in `--dir`. Do not point it at a sensitive directory.
 - Advisory file locks protect against concurrent writers that use the same
@@ -38,12 +35,10 @@
 
 ## AI assistant
 
-- **No token streaming:** the reply is parsed and applied after the provider
-  response completes. The canvas updates immediately at that point, but text and
-  actions do not appear progressively.
-- **No native tool calls:** providers are not given function/tool schemas. The
-  model must return the documented JSON object; malformed JSON is shown as an
-  error and leaves the map unchanged.
+- **Streaming fallbacks:** OpenAI-compatible and Anthropic providers stream SSE
+  replies and use native `apply_map_plan` tool calls; OpenCode local remains
+  non-streaming and JSON-in-content plans are still accepted as a fallback.
+  Malformed JSON is shown as an error and leaves the map unchanged.
 - **No retry or cancel:** requests have a 120-second timeout, and the send
   button is disabled until the worker returns. Closing the panel does not cancel
   the request.
@@ -57,9 +52,9 @@
   only the last 12 user/assistant messages are sent as context. The selected
   provider/model/base URL also reset to preset defaults on launch (keys persist
   in the keyring).
-- **Action coverage:** AI actions can edit text, notes, colors, collapsed state,
-  structure, layout, title and theme. Manual positions, cross-links, export and
-  file open/save are not AI actions.
+- **Action coverage:** AI actions can edit text, notes, node links, colors,
+  collapsed state, structure, layout, title and theme. Manual positions,
+  cross-branch links, export and file open/save are not AI actions.
 - **One undo step:** the whole turn is atomic. If any action is invalid, no
   action from that turn is applied.
 - **Keys:** the keyring may be unavailable on headless Linux or locked

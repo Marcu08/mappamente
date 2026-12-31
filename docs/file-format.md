@@ -145,8 +145,8 @@ file untouched. Reads acquire an advisory shared lock so they do not race with a
 concurrent writer.
 
 Loads reject files larger than 5 MiB (`MAX_MAP_FILE_BYTES`) before reading them,
-so a malformed or hostile file cannot exhaust memory. Markdown input and text
-fields have their own limits when edited through the MCP server.
+so a malformed or hostile file cannot exhaust memory. Imported outline text and
+text fields have their own limits when edited through the MCP server.
 
 ## Recovery files
 
@@ -167,14 +167,33 @@ or a confirmed discard.
 | Format | Direction | Status |
 | --- | --- | --- |
 | Markdown indented bullets | import/export | Implemented (lossy: labels and tree; notes/colors/positions lost) |
+| OPML 2.0 | import/export | Implemented (lossy: labels, notes, links and tree; colors/positions/collapsed lost) |
+| FreeMind `.mm` | import/export | Implemented (lossy: labels, notes, colors, links, folded state and tree; manual positions lost) |
 | SVG | export | Implemented (`mappamente render`) |
-| OPML 2.0 | import/export | Planned |
-| FreeMind `.mm` | import/export | Planned |
-| PNG | export | Implemented |
+| PNG / JPEG | export | Implemented (2× raster rendering) |
+| PDF | export | Implemented (vector text, A3 tiling) |
 
 Markdown parsing requires exactly one root bullet. The first heading, if
 present, becomes the map title; otherwise the root label is used. Notes,
 colors, positions and collapsed state are not represented.
+
+OPML files use `<opml version="2.0">` with `<head><title>` for the map title
+and nested `<outline text>` elements for nodes. Notes and node links are carried
+in legacy `_note` and `_link` attributes so standard OPML readers ignore them
+safely. A single top-level outline becomes the root; multiple top-level
+outlines are attached under a synthetic root named after the document title.
+
+FreeMind files use `<map version="1.0.1">` with nested `<node TEXT>` elements.
+Node colors (`COLOR`), folded branches (`FOLDED="true"`), links (`LINK`) and
+notes (`<richcontent TYPE="NOTE">` HTML flattened to plain text on import) are
+preserved on a round trip. IDs, icons, edges and other FreeMind styling are not
+imported. A missing root node is rejected; multiple top-level nodes are wrapped
+under a synthetic root.
+
+Markdown, OPML and FreeMind are imported text formats: in the GUI they open like
+native maps, but edits are not autosaved over the source and **Save As** writes
+a native `.mappa` copy. External changes to the source are detected with a
+content-hash revision.
 
 ## Media type
 

@@ -144,6 +144,8 @@ enum ExportFormat {
     Png,
     Pdf,
     Jpeg,
+    Opml,
+    Freemind,
 }
 
 impl ExportFormat {
@@ -153,6 +155,8 @@ impl ExportFormat {
             Self::Png => "PNG",
             Self::Pdf => "PDF",
             Self::Jpeg => "JPEG",
+            Self::Opml => "OPML",
+            Self::Freemind => "FreeMind",
         }
     }
 
@@ -162,6 +166,8 @@ impl ExportFormat {
             Self::Png => "png",
             Self::Pdf => "pdf",
             Self::Jpeg => "jpg",
+            Self::Opml => "opml",
+            Self::Freemind => "mm",
         }
     }
 }
@@ -206,7 +212,10 @@ struct MarkdownRevisionCache {
 }
 
 fn is_markdown_path(path: &Path) -> bool {
-    matches!(io::extension(path).as_deref(), Some("md" | "markdown"))
+    matches!(
+        io::extension(path).as_deref(),
+        Some("md" | "markdown" | "opml" | "mm")
+    )
 }
 
 fn markdown_modified_ns(metadata: &std::fs::Metadata) -> u64 {
@@ -695,7 +704,10 @@ impl MappamenteApp {
         if let Some(path) = rfd::FileDialog::new()
             .set_title(Text::DialogOpenTitle.get(lang))
             .add_filter(Text::FilterMaps.get(lang), &["mappa", "json"])
-            .add_filter(Text::FilterMarkdown.get(lang), &["md", "markdown"])
+            .add_filter(
+                Text::FilterMarkdown.get(lang),
+                &["md", "markdown", "opml", "mm"],
+            )
             .pick_file()
         {
             self.load(path);
@@ -3759,6 +3771,27 @@ impl MappamenteApp {
                                     ui.close();
                                 }
                                 ui.separator();
+                                if ui
+                                    .add_enabled(
+                                        !export_busy,
+                                        egui::Button::new(Text::ExportOpml.get(lang)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.export_map(ExportFormat::Opml, ui.ctx());
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !export_busy,
+                                        egui::Button::new(Text::ExportFreemind.get(lang)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.export_map(ExportFormat::Freemind, ui.ctx());
+                                    ui.close();
+                                }
+                                ui.separator();
                                 if ui.button(Text::CopyImage.get(lang)).clicked() {
                                     self.copy_map_image(ui.ctx());
                                     ui.close();
@@ -4143,6 +4176,8 @@ impl MappamenteApp {
                 ExportFormat::Pdf => export::export_pdf_with_info(&snapshot, &path)
                     .map(|info| Some(MappamenteApp::pdf_export_notice(lang, &info))),
                 ExportFormat::Jpeg => export::export_jpeg(&snapshot, &path).map(|()| None),
+                ExportFormat::Opml => export::export_opml(&snapshot, &path).map(|()| None),
+                ExportFormat::Freemind => export::export_freemind(&snapshot, &path).map(|()| None),
             }
             .map_err(|error| format!("{error:#}"))
         };
@@ -6778,9 +6813,15 @@ mod tests {
     }
 
     #[test]
-    fn png_format_metadata_is_wired() {
+    fn export_format_metadata_is_wired() {
         assert_eq!(ExportFormat::Png.label(), "PNG");
         assert_eq!(ExportFormat::Png.extension(), "png");
+        assert_eq!(ExportFormat::Opml.label(), "OPML");
+        assert_eq!(ExportFormat::Opml.extension(), "opml");
+        assert_eq!(ExportFormat::Freemind.label(), "FreeMind");
+        assert_eq!(ExportFormat::Freemind.extension(), "mm");
+        assert!(is_markdown_path(Path::new("outline.opml")));
+        assert!(is_markdown_path(Path::new("outline.mm")));
     }
 
     #[test]

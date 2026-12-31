@@ -9,7 +9,7 @@ mappamente [COMMAND]
 
 Commands:
   new      Create a new .mappa file
-  convert  Convert between .mappa, .md and .svg
+  convert  Convert between .mappa, .md, .opml, .mm and .svg
   render   Render a map to SVG
   gui      Open the editor
   help     Print help for a command
@@ -39,16 +39,22 @@ mappamente new "My ideas.mappa" --title "Ideas" --root "Central idea" --layout r
 mappamente convert <INPUT> <OUTPUT> [--layout ...] [--theme ...] [--force]
 ```
 
-Reads `.mappa`, `.json`, `.md` or `.markdown`; writes `.mappa`, `.json`, `.md`,
-`.markdown` or `.svg`. When the output has no extension, `.mappa` is used.
-`--layout` and `--theme` override the values stored in the map.
+Reads `.mappa`, `.json`, `.md`, `.markdown`, `.opml` or `.mm`; writes `.mappa`,
+`.json`, `.md`, `.markdown`, `.opml`, `.mm` or `.svg`. When the output has no
+extension, `.mappa` is used. `--layout` and `--theme` override the values stored
+in the map.
 
 Markdown conversion is intentionally lossy: labels and tree structure survive;
-notes, colors, manual positions and collapsed state do not.
+notes, colors, manual positions and collapsed state do not. OPML preserves
+labels, tree structure, notes and links. FreeMind `.mm` also preserves colors and
+folded state. Manual positions are never exported to these formats.
 
 ```powershell
 mappamente convert outline.md map.mappa
 mappamente convert map.mappa outline.md
+mappamente convert map.mappa outline.opml
+mappamente convert outline.opml map.mappa
+mappamente convert map.mappa map.mm
 mappamente convert map.mappa preview.svg --theme paper --layout radial
 ```
 
@@ -74,9 +80,9 @@ mappamente render docs/demo.mappa docs/screenshot.svg --theme light --layout tre
 mappamente gui [FILE]
 ```
 
-Opens the editor. It accepts `.mappa`, `.json`, `.md` and
-`.markdown`; invalid files show an error banner while keeping the welcome map.
-You can also drag a file onto the window or use **Open…**.
+Opens the editor. It accepts `.mappa`, `.json`, `.md`, `.markdown`, `.opml` and
+`.mm`; invalid files show an error banner while keeping the welcome map. You
+can also drag a file onto the window or use **Open…**.
 
 ## Exit codes and errors
 

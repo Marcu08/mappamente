@@ -30,7 +30,7 @@ struct Cli {
 enum Command {
     /// Create a new .mappa file
     New(NewArgs),
-    /// Convert between .mappa, .md and .svg
+    /// Convert between .mappa, .md, .opml, .mm and .svg
     Convert(ConvertArgs),
     /// Render a map to SVG
     Render(RenderArgs),
@@ -62,10 +62,10 @@ struct NewArgs {
 
 #[derive(Debug, Args)]
 struct ConvertArgs {
-    /// Input file (.mappa, .json, .md, .markdown)
+    /// Input file (.mappa, .json, .md, .markdown, .opml, .mm)
     input: PathBuf,
 
-    /// Output file (.mappa, .json, .md, .markdown, .svg)
+    /// Output file (.mappa, .json, .md, .markdown, .opml, .mm, .svg)
     output: PathBuf,
 
     /// Override the layout stored in the map
@@ -83,7 +83,7 @@ struct ConvertArgs {
 
 #[derive(Debug, Args)]
 struct RenderArgs {
-    /// Input file (.mappa, .json, .md, .markdown)
+    /// Input file (.mappa, .json, .md, .markdown, .opml, .mm)
     input: PathBuf,
 
     /// Output SVG file (`.svg` is added when the extension is missing)
@@ -108,7 +108,7 @@ struct RenderArgs {
 
 #[derive(Debug, Args)]
 struct GuiArgs {
-    /// Map to open (.mappa, .json, .md, .markdown)
+    /// Map to open (.mappa, .json, .md, .markdown, .opml, .mm)
     file: Option<PathBuf>,
 }
 
@@ -253,9 +253,9 @@ fn render(args: RenderArgs) -> Result<()> {
 
 fn ensure_supported_output(path: &Path) -> Result<()> {
     match io::extension(path).as_deref() {
-        Some("mappa" | "json" | "md" | "markdown" | "svg") => Ok(()),
+        Some("mappa" | "json" | "md" | "markdown" | "opml" | "mm" | "svg") => Ok(()),
         Some(other) => bail!(
-            "{}: unsupported output format .{other} (expected .mappa, .json, .md, .markdown or .svg)",
+            "{}: unsupported output format .{other} (expected .mappa, .json, .md, .markdown, .opml, .mm or .svg)",
             path.display()
         ),
         None => bail!("{}: the output file has no extension", path.display()),

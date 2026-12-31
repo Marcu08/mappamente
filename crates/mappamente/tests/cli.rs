@@ -260,6 +260,68 @@ fn convert_handles_markdown_json_and_svg() {
 }
 
 #[test]
+fn convert_handles_opml_and_freemind_round_trips() {
+    let directory = temporary_directory("convert-xml");
+    let source = directory.join("source.mappa");
+    let mut map = mappamente_core::MindMap::new("Interop", "Root");
+    let root = map.root.id.clone();
+    let branch = map.add_child(&root, "Branch & <tag>").unwrap();
+    map.set_note(&branch, "Line one\nLine two").unwrap();
+    map.set_link(&branch, Some("https://example.com/docs?a=1&b=2"))
+        .unwrap();
+    map.set_color(&branch, Some("#ff8800")).unwrap();
+    map.set_collapsed(&branch, true).unwrap();
+    map.add_child(&branch, "Leaf").unwrap();
+    io::json::save(&source, &map).unwrap();
+
+    let opml = directory.join("out.opml");
+    assert_success(run([
+        OsStr::new("convert"),
+        source.as_os_str(),
+        opml.as_os_str(),
+    ]));
+    let opml_text = fs::read_to_string(&opml).unwrap();
+    assert!(opml_text.contains("<opml version=\"2.0\">"));
+    assert!(opml_text.contains("_note=\"Line one&#10;Line two\""));
+    let from_opml = io::load_path(&opml).unwrap();
+    assert_eq!(from_opml.title, "Interop");
+    assert_eq!(from_opml.root.children[0].text, "Branch & <tag>");
+    assert_eq!(from_opml.root.children[0].note, "Line one\nLine two");
+    assert_eq!(
+        from_opml.root.children[0].link.as_deref(),
+        Some("https://example.com/docs?a=1&b=2")
+    );
+    assert_eq!(from_opml.root.children[0].children[0].text, "Leaf");
+
+    let freemind = directory.join("out.mm");
+    assert_success(run([
+        OsStr::new("convert"),
+        source.as_os_str(),
+        freemind.as_os_str(),
+    ]));
+    let mm_text = fs::read_to_string(&freemind).unwrap();
+    assert!(mm_text.contains("FOLDED=\"true\""));
+    let from_mm = io::load_path(&freemind).unwrap();
+    let imported = &from_mm.root.children[0];
+    assert_eq!(imported.color.as_deref(), Some("#ff8800"));
+    assert!(imported.collapsed);
+    assert_eq!(imported.note, "Line one\nLine two");
+    assert_eq!(imported.children[0].text, "Leaf");
+
+    let back = directory.join("back.mappa");
+    assert_success(run([
+        OsStr::new("convert"),
+        freemind.as_os_str(),
+        back.as_os_str(),
+    ]));
+    let restored = io::json::load(&back).unwrap();
+    assert_eq!(restored.root.children[0].color.as_deref(), Some("#ff8800"));
+    assert!(restored.root.children[0].collapsed);
+
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
 fn convert_applies_layout_override() {
     let directory = temporary_directory("convert-layout");
     let source = directory.join("source.md");

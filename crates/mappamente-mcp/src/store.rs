@@ -113,6 +113,10 @@ pub enum ExportFormat {
     Svg,
     /// Markdown outline (lossy).
     Markdown,
+    /// OPML 2.0 outline.
+    Opml,
+    /// FreeMind `.mm` document.
+    Freemind,
     /// Native `.mappa` JSON.
     Mappa,
 }
@@ -123,6 +127,8 @@ impl ExportFormat {
         match value.to_ascii_lowercase().as_str() {
             "svg" => Ok(Self::Svg),
             "markdown" | "md" => Ok(Self::Markdown),
+            "opml" => Ok(Self::Opml),
+            "freemind" | "mm" => Ok(Self::Freemind),
             "mappa" | "json" => Ok(Self::Mappa),
             other => Err(StoreError::InvalidExportFormat(other.to_owned())),
         }
@@ -134,6 +140,8 @@ impl ExportFormat {
         match self {
             Self::Svg => "svg",
             Self::Markdown => "markdown",
+            Self::Opml => "opml",
+            Self::Freemind => "freemind",
             Self::Mappa => "mappa",
         }
     }
@@ -142,6 +150,8 @@ impl ExportFormat {
         match self {
             Self::Svg => &["svg"],
             Self::Markdown => &["md", "markdown"],
+            Self::Opml => &["opml"],
+            Self::Freemind => &["mm"],
             Self::Mappa => MAP_EXTENSIONS,
         }
     }
@@ -150,6 +160,8 @@ impl ExportFormat {
         match self {
             Self::Svg => "svg",
             Self::Markdown => "md",
+            Self::Opml => "opml",
+            Self::Freemind => "mm",
             Self::Mappa => "mappa",
         }
     }
@@ -158,6 +170,8 @@ impl ExportFormat {
         match self {
             Self::Svg => ".svg",
             Self::Markdown => ".md or .markdown",
+            Self::Opml => ".opml",
+            Self::Freemind => ".mm",
             Self::Mappa => MAP_EXTENSIONS_LABEL,
         }
     }
@@ -468,6 +482,8 @@ impl MapStore {
         let content = match format {
             ExportFormat::Svg => mappamente_core::export::svg::to_svg(&map, &Default::default()),
             ExportFormat::Markdown => markdown::to_markdown(&map),
+            ExportFormat::Opml => mappamente_core::io::opml::to_opml(&map),
+            ExportFormat::Freemind => mappamente_core::io::freemind::to_freemind(&map),
             ExportFormat::Mappa => json::to_string(&map)?,
         };
         json::write_atomic(&output_path, content.as_bytes())?;
@@ -587,6 +603,8 @@ fn default_export_name(map_name: &str, format: ExportFormat) -> String {
     match format {
         ExportFormat::Svg => format!("{stem}.svg"),
         ExportFormat::Markdown => format!("{stem}.md"),
+        ExportFormat::Opml => format!("{stem}.opml"),
+        ExportFormat::Freemind => format!("{stem}.mm"),
         ExportFormat::Mappa => format!("{stem}.export.mappa"),
     }
 }

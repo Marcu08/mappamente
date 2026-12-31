@@ -528,6 +528,18 @@ pub fn export_png(map: &MindMap, path: &Path) -> Result<()> {
     write_export(path, &bytes)
 }
 
+/// Exports the map as an OPML 2.0 document.
+pub fn export_opml(map: &MindMap, path: &Path) -> Result<()> {
+    let text = mappamente_core::io::opml::to_opml(map);
+    write_export(path, text.as_bytes())
+}
+
+/// Exports the map as a FreeMind `.mm` document.
+pub fn export_freemind(map: &MindMap, path: &Path) -> Result<()> {
+    let text = mappamente_core::io::freemind::to_freemind(map);
+    write_export(path, text.as_bytes())
+}
+
 /// Renders the map to RGBA pixels for the system clipboard ("copy as image").
 pub fn render_map_rgba(map: &MindMap) -> Result<(u32, u32, Vec<u8>)> {
     let markup = svg::to_svg(map, &SvgOptions::default());

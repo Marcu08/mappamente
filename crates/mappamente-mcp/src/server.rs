@@ -217,7 +217,7 @@ impl MappamenteServer {
     }
 
     #[tool(
-        description = "Export a map inside the server directory as svg, markdown or mappa (native JSON). `output` is a simple file name and may omit the extension. Existing files require overwrite=true. A native export never overwrites its source map."
+        description = "Export a map inside the server directory as svg, markdown, opml, freemind or mappa (native JSON). `output` is a simple file name and may omit the extension. Existing files require overwrite=true. A native export never overwrites its source map."
     )]
     fn export(
         &self,
@@ -380,7 +380,7 @@ struct SetLayoutParams {
 struct ExportParams {
     /// Map file name.
     map: String,
-    /// Export format: svg, markdown or mappa.
+    /// Export format: svg, markdown, opml, freemind or mappa.
     format: String,
     /// Output file name; omitted derives it from the map name.
     #[serde(default)]

@@ -284,7 +284,9 @@ texts! {
     // Dialogs and file errors.
     DialogOpenTitle: "Open a map", "Apri una mappa";
     FilterMaps: "Mappamente maps", "Mappe Mappamente";
-    FilterMarkdown: "Markdown outlines", "Sintesi Markdown";
+    FilterMarkdown: "Markdown, OPML and FreeMind", "Markdown, OPML e FreeMind";
+    ExportOpml: "Export OPML…", "Esporta OPML…";
+    ExportFreemind: "Export FreeMind…", "Esporta FreeMind…";
     DialogSaveTitle: "Save map", "Salva mappa";
     FilterMapSingle: "Mappamente map", "Mappa Mappamente";
     ErrorOpen: "Could not open {0}: {1}", "Impossibile aprire {0}: {1}";

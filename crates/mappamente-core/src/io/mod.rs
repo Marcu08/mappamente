@@ -1,10 +1,13 @@
 //! Reading and writing map files.
 
 pub mod draft;
+pub mod freemind;
 pub mod json;
 pub mod lock;
 pub mod markdown;
+pub mod opml;
 pub mod recovery;
+pub(crate) mod xml;
 
 use std::fs;
 use std::io::Read;
@@ -32,16 +35,18 @@ pub(crate) fn ensure_file_size(path: &Path) -> Result<()> {
 
 /// Loads a map, choosing the format from the file extension.
 ///
-/// Supported inputs: `.mappa`/`.json` (native) and `.md`/`.markdown` (outline).
+/// Supported inputs: `.mappa`/`.json` (native), `.md`/`.markdown` (outline),
+/// `.opml` (OPML 2.0) and `.mm` (FreeMind).
 pub fn load_path(path: &Path) -> Result<MindMap> {
     load_path_with_revision(path).map(|(map, _)| map)
 }
 
 /// Loads a map together with the revision of the exact content it came from.
 ///
-/// Native maps use their `modified_at` revision. Markdown outlines are opened
-/// and read once; the same bytes are hashed and parsed, so a concurrent write
-/// cannot attach the hash of one version to the map of another.
+/// Native maps use their `modified_at` revision. Imported text formats
+/// (Markdown, OPML, FreeMind) are read once; the same bytes are hashed and
+/// parsed, so a concurrent write cannot attach the hash of one version to the
+/// map of another.
 pub fn load_path_with_revision(path: &Path) -> Result<(MindMap, u64)> {
     ensure_file_size(path)?;
     match extension(path).as_deref() {
@@ -50,19 +55,24 @@ pub fn load_path_with_revision(path: &Path) -> Result<(MindMap, u64)> {
             let revision = map.modified_at;
             Ok((map, revision))
         }
-        Some("md" | "markdown") => {
+        Some(kind @ ("md" | "markdown" | "opml" | "mm")) => {
             let (bytes, revision) = read_bounded(path)?;
-            let map = markdown_from_bytes(&bytes)?;
+            let map = match kind {
+                "md" | "markdown" => markdown_from_bytes(&bytes)?,
+                "opml" => opml::from_opml(utf8_text(&bytes)?)?,
+                _ => freemind::from_freemind(utf8_text(&bytes)?)?,
+            };
             Ok((map, revision))
         }
         Some("svg") => Err(Error::Parse(
-            "SVG is an export format; use a .mappa or .md file as input".to_owned(),
+            "SVG is an export format; use a .mappa, .md, .opml or .mm file as input".to_owned(),
         )),
         Some(other) => Err(Error::Parse(format!(
-            "unsupported input format: .{other} (expected .mappa, .json, .md or .markdown)"
+            "unsupported input format: .{other} (expected .mappa, .json, .md, .markdown, .opml or .mm)"
         ))),
         None => Err(Error::Parse(
-            "the input file has no extension; use .mappa, .json, .md or .markdown".to_owned(),
+            "the input file has no extension; use .mappa, .json, .md, .markdown, .opml or .mm"
+                .to_owned(),
         )),
     }
 }
@@ -105,6 +115,11 @@ fn markdown_from_bytes(bytes: &[u8]) -> Result<MindMap> {
     markdown::from_markdown(text)
 }
 
+fn utf8_text(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes)
+        .map_err(|error| Error::Parse(format!("the document is not valid UTF-8: {error}")))
+}
+
 /// FNV-1a over the loaded bytes. The revision only has to be stable for the
 /// lifetime of the process; it is never written to disk.
 fn content_hash(bytes: &[u8]) -> u64 {
@@ -118,8 +133,9 @@ fn content_hash(bytes: &[u8]) -> u64 {
 
 /// Saves a map, choosing the format from the file extension.
 ///
-/// Supported outputs: `.mappa`/`.json` (native) and `.md`/`.markdown` (lossy
-/// outline). SVG output is produced by [`crate::export::svg`].
+/// Supported outputs: `.mappa`/`.json` (native), `.md`/`.markdown` (lossy
+/// outline), `.opml` (OPML 2.0) and `.mm` (FreeMind). SVG output is produced
+/// by [`crate::export::svg`].
 pub fn save_path(path: &Path, map: &MindMap) -> Result<()> {
     map.validate()?;
     let _lock = FileLock::exclusive(path)?;
@@ -129,14 +145,23 @@ pub fn save_path(path: &Path, map: &MindMap) -> Result<()> {
             let text = markdown::to_markdown(map);
             json::write_atomic(path, text.as_bytes())
         }
+        Some("opml") => {
+            let text = opml::to_opml(map);
+            json::write_atomic(path, text.as_bytes())
+        }
+        Some("mm") => {
+            let text = freemind::to_freemind(map);
+            json::write_atomic(path, text.as_bytes())
+        }
         Some("svg") => Err(Error::Parse(
             "use `mappamente render` (or export::svg) to write SVG files".to_owned(),
         )),
         Some(other) => Err(Error::Parse(format!(
-            "unsupported output format: .{other} (expected .mappa, .json, .md or .markdown)"
+            "unsupported output format: .{other} (expected .mappa, .json, .md, .markdown, .opml or .mm)"
         ))),
         None => Err(Error::Parse(
-            "the output file has no extension; use .mappa, .json, .md or .markdown".to_owned(),
+            "the output file has no extension; use .mappa, .json, .md, .markdown, .opml or .mm"
+                .to_owned(),
         )),
     }
 }
@@ -146,7 +171,7 @@ pub fn save_path(path: &Path, map: &MindMap) -> Result<()> {
 pub fn is_supported_map_file(path: &Path) -> bool {
     matches!(
         extension(path).as_deref(),
-        Some("mappa" | "json" | "md" | "markdown")
+        Some("mappa" | "json" | "md" | "markdown" | "opml" | "mm")
     )
 }
 
@@ -214,11 +239,29 @@ mod tests {
 
     #[test]
     fn detects_supported_files() {
-        for path in ["a.mappa", "b.JSON", "c.md", "d.MARKDOWN"] {
+        for path in ["a.mappa", "b.JSON", "c.md", "d.MARKDOWN", "e.opml", "f.mm"] {
             assert!(is_supported_map_file(Path::new(path)), "{path}");
         }
-        assert!(!is_supported_map_file(Path::new("e.svg")));
-        assert!(!is_supported_map_file(Path::new("f")));
+        assert!(!is_supported_map_file(Path::new("g.svg")));
+        assert!(!is_supported_map_file(Path::new("h")));
+    }
+
+    #[test]
+    fn opml_and_freemind_load_save_and_use_content_revisions() {
+        let directory = temporary_directory("xml-formats");
+        let source_md = directory.join("source.md");
+        fs::write(&source_md, "- Root\n  - Child\n").unwrap();
+        let map = load_path(&source_md).unwrap();
+
+        for name in ["map.opml", "map.mm"] {
+            let path = directory.join(name);
+            save_path(&path, &map).unwrap();
+            let (loaded, revision) = load_path_with_revision(&path).unwrap();
+            assert_eq!(loaded.root.text, "Root", "{name}");
+            assert_eq!(loaded.root.children[0].text, "Child", "{name}");
+            assert_eq!(revision, content_revision(&path).unwrap(), "{name}");
+        }
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

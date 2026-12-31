@@ -1,11 +1,14 @@
 # Known issues and limitations
 
-## Current version (0.6.0)
+## Current version (0.7.0)
 
-- Cross-branch links (`links`) are reserved and validated but never rendered.
 - Imported text formats (Markdown, OPML, FreeMind) are not autosaved over the
   source; the user must explicitly Save As a native `.mappa` copy.
 - Manual node positions are not exported to Markdown, OPML or FreeMind.
+- Single-window only; opening a second file starts a second process.
+- Cancellation is observed between network reads/SSE chunks; a provider that
+  stalls before sending headers can only be ignored by the UI until the request
+  timeout or the worker drops it.
 - Single-window only; opening a second file starts a second process.
 - External changes trigger a Reload / Keep Local / Save As dialog when local
   edits exist. "Keep Local" deliberately freezes the on-disk base revision so
@@ -23,10 +26,12 @@
   rejected on every platform to keep behavior portable.
 - `list_maps` loads every map to read its metadata, so it costs O(total map
   size) per call.
-- Link tools are intentionally absent. Existing `links` are preserved on save
-  but are not exposed to clients.
+- Cross-links are exposed through `add_link`, `remove_link`, `set_link_label`
+  and as the `links` array in read/mutation responses.
 - MCP export supports SVG, Markdown, OPML, FreeMind and native JSON; PDF, PNG
   and JPEG export is GUI-only.
+- MCP has 14 tools; map-editing tools delegate to the shared `mappamente-tools`
+  actions and `apply_actions` exposes the full AI batch schema.
 - The trust model is local: anyone who can launch the server can edit every map
   in `--dir`. Do not point it at a sensitive directory.
 - Advisory file locks protect against concurrent writers that use the same
@@ -39,22 +44,24 @@
   replies and use native `apply_map_plan` tool calls; OpenCode local remains
   non-streaming and JSON-in-content plans are still accepted as a fallback.
   Malformed JSON is shown as an error and leaves the map unchanged.
-- **No retry or cancel:** requests have a 120-second timeout, and the send
-  button is disabled until the worker returns. Closing the panel does not cancel
-  the request.
+- **Cancel/retry:** requests have a 120-second timeout; Cancel stops streaming
+  and ignores the worker result, while Retry re-sends the last failed or
+  cancelled request without duplicating the user message.
+- **Session persistence:** provider/model/base URL/mode and chat transcript are
+  stored in `ai.json` in the config directory; API keys stay in the keyring or
+  environment. Pending previews are never persisted.
 - **Context limit:** maps whose outline exceeds 120,000 characters are refused;
   they are never truncated silently. The limit covers the map outline, not the
   full request, so a long chat can still hit a provider context window and
   return an error.
 - **UI work:** very large valid action plans are validated and applied on the UI
   thread after the response arrives; this can briefly stall rendering.
-- **History is in-memory:** chat turns are not persisted across restarts, and
-  only the last 12 user/assistant messages are sent as context. The selected
-  provider/model/base URL also reset to preset defaults on launch (keys persist
-  in the keyring).
-- **Action coverage:** AI actions can edit text, notes, node links, colors,
-  collapsed state, structure, layout, title and theme. Manual positions,
-  cross-branch links, export and file open/save are not AI actions.
+- **Context window:** only the last 12 user/assistant messages are sent as
+  context, while the full transcript and provider/model/base URL persist in
+  `ai.json` across restarts (keys stay in the keyring/environment).
+- **Action coverage:** AI actions can edit text, notes, node links, cross-branch
+  links, colors, collapsed state, structure, layout, title and theme. Manual
+  positions, export and file open/save are not AI actions.
 - **One undo step:** the whole turn is atomic. If any action is invalid, no
   action from that turn is applied.
 - **Keys:** the keyring may be unavailable on headless Linux or locked
@@ -137,24 +144,26 @@
 
 ## Testing
 
-- The 0.4.0 gate runs 432 passing tests and 9 ignored tests across core,
-  GUI/CLI, MCP and AI. Doc tests: 0.
+- The 0.7.0 gate runs the workspace unit/integration tests across core, tools,
+  GUI/CLI, MCP and AI, plus `scripts/gui-smoke.ps1` for a real desktop launch.
 - AI HTTP tests run a local `TcpListener` mock and verify OpenAI-compatible,
   Anthropic and OpenCode-local request paths, auth headers, bodies and response
   parsing without external network access.
 - The AI panel unit test starts the real worker thread against a local mock,
   parses the plan and applies it to a live `MindMap`.
 - The MCP stdio integration test spawns the real binary, performs the initialize
-  handshake, lists the ten tools and exercises create/add/subtree/update/layout/
-  export/delete plus sandbox, missing-map and stale-token errors.
+  handshake, lists the tools and exercises create/add/subtree/update/layout/
+  links/apply_actions/export/delete plus sandbox, missing-map and stale-token
+  errors.
 - The 1,111-node layout test has a generous 5-second guard in debug builds; it
   is not a micro-benchmark. Release layout measured at ~3 ms on this machine.
 - Redesigned canvas, release build, 1,111-node map in fit view: 5.78 ms average
   eframe CPU time per frame, 6.45 ms p95 (240 samples; the 168 ms maximum is the
   first-frame/startup spike). This is CPU-side frame time, not a GPU profile.
-- GUI flows were smoke-tested manually with DPI-aware mouse/keyboard automation
-  (create, edit, delete, undo, drag-reparent, save). There are no automated UI
-  tests yet.
+- `scripts/gui-smoke.ps1` provides a repeatable Windows desktop smoke test
+  (CLI round trips, real GUI launch, AI panel shortcut, screenshots, clean
+  close); complex canvas interactions are still verified with ad-hoc DPI-aware
+  automation and integration tests.
 - No property-based testing yet; overlap and determinism tests use fixed
   generated trees.
 

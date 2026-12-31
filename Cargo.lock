@@ -2710,7 +2710,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "mappamente"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2733,7 +2733,7 @@ dependencies = [
 
 [[package]]
 name = "mappamente-ai"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "keyring",
  "mappamente-core",
@@ -2746,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "mappamente-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "criterion",
  "fastrand",
@@ -2761,7 +2761,7 @@ dependencies = [
 
 [[package]]
 name = "mappamente-mcp"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2778,7 +2778,7 @@ dependencies = [
 
 [[package]]
 name = "mappamente-tools"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "mappamente-core",
  "schemars",

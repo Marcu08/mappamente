@@ -24,18 +24,15 @@ tolerance handle evolution.
 ## D3 — MCP server and in-app AI share one tool layer
 
 **Date:** 2026-11-25
-**Status:** accepted in principle; not fully realized yet (see D18)
+**Status:** accepted and implemented in 0.7.0 (`mappamente-tools`)
 
-The same tool definitions and handlers will serve:
-1. the stdio MCP server for external clients (Claude Desktop, Cursor, ...);
-2. the in-app AI panel that accepts an API key.
-
-This avoids duplicated validation and keeps behavior identical. External MCP
-writes files atomically; the GUI watches and reloads them for live feedback.
-An optional loopback HTTP transport can be added later if file races become a
-problem. The M3 implementation uses a separate in-memory JSON action protocol
-for the AI panel; unifying it with the MCP registry is tracked as follow-up
-work.
+The shared map-action definitions, execution engine, preview diffing and
+schema/example catalogue live in `mappamente-tools`. The in-app AI panel uses
+them through `mappamente-ai`; the MCP server exposes the same `MapAction` type
+in `apply_actions` and routes its individual mutation tools through the same
+execution functions. MCP filesystem operations (discovery, optimistic
+concurrency, atomic writes, export) remain specific to the MCP store. External
+MCP writes files atomically; the GUI watches and reloads them for live feedback.
 
 ## D4 — Snapshot undo with coalescing
 

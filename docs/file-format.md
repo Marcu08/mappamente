@@ -55,7 +55,7 @@ field order, so diffs stay readable.
 | `created_at` | integer | yes | Unix timestamp in milliseconds. |
 | `modified_at` | integer | yes | Unix timestamp in milliseconds. |
 | `root` | object | yes | Root node. Every map has exactly one root. |
-| `links` | array | no | Reserved for cross-branch links. Omitted when empty. |
+| `links` | array | no | Cross-branch links (`from`, `to`, optional `label`). Omitted when empty. |
 | `sources` | array | no | Attached references (URLs or local files). Omitted when empty. |
 
 ## Node fields
@@ -115,16 +115,22 @@ that every implementation renders the same value.
 `collapsed: true` is a view state. The children remain in the file and in
 outline exports; the layout engine simply does not position them.
 
-### Links (reserved)
+### Cross-links
 
-`links` is reserved for future cross-branch connections:
+`links` stores cross-branch connections:
 
 ```json
 "links": [{ "from": "n_a", "to": "n_b", "label": "related" }]
 ```
 
-Both endpoints must exist. Version 1 writes the field only when the list is not
-empty; the current UI does not render links yet.
+Both endpoints must exist and be distinct; self-links, duplicate pairs (in
+either direction), labels longer than 500 characters and more than 1,000 links
+per map are rejected. Version 1 writes the field only when the list is not
+empty. The GUI renders links as dashed accent-coloured curves with optional
+label pills, the node panel edits them, SVG export includes them, and removing
+a node or subtree purges every link that touches it. Cross-links are also
+available through the MCP `add_link`/`remove_link`/`set_link_label` tools and
+the AI `add_cross_link`/`remove_cross_link`/`set_cross_link_label` actions.
 
 ## Compatibility rules
 
@@ -133,7 +139,7 @@ empty; the current UI does not render links yet.
 - A file with a `version` other than `1` is rejected with a clear error instead
   of being guessed at.
 - Values are validated on both save and load: duplicate ids, invalid colors,
-  non-finite positions, and dangling links are errors.
+  non-finite positions, dangling/self/duplicate cross-links are errors.
 
 ## Writing safely
 

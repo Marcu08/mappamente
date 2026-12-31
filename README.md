@@ -7,7 +7,7 @@
 **Mind maps, charted.**
 
 [![CI](https://github.com/Marcu08/mappamente/actions/workflows/ci.yml/badge.svg)](https://github.com/Marcu08/mappamente/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.6.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.7.0-blue)](CHANGELOG.md)
 [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
@@ -26,11 +26,11 @@ name combines *mappa* (map) and *mente* (mind). It is built to stay small: a
 native window, no WebView, plain JSON files you can read and diff, and a CLI
 you can script. Editing, layout, themes and undo are local and instant.
 
-> **v0.6.0** broadens interchange and the AI panel: import/export OPML 2.0 and
-> FreeMind `.mm`, stream replies from OpenAI-compatible and Anthropic providers,
-> use provider-native tool calling for map edits, and attach, change or clear
-> node links with the assistant. Every AI change is still preview-confirmed,
-> and the `.mappa` schema stays at version 1.
+> **v0.7.0** adds cross-branch connectors (rendered in the canvas and SVG,
+> editable from the node panel, MCP and AI), cancellable/retryable AI requests
+> with persisted provider settings and chat history, and one shared map-action
+> registry used by both the AI panel and the MCP server. Every AI change is
+> still preview-confirmed, and the `.mappa` schema stays at version 1.
 
 ## Highlights
 
@@ -40,8 +40,8 @@ you can script. Editing, layout, themes and undo are local and instant.
 | **Drag to organise** | Drag a branch to move it, or drop it on another node to reparent it. Drag the background to pan. |
 | **Your data** | `.mappa` is readable JSON with a schema version. Writes are atomic and validated; autosave and recovery snapshots protect recent work. |
 | **Interop, not lock-in** | Import and export Markdown outlines, OPML 2.0 and FreeMind `.mm`; export standalone SVG, PNG, PDF and JPEG with four themes, or copy the map as an image. |
-| **Agent-ready** | A stdio MCP server exposes reading and editing to Claude Desktop, Claude Code and other MCP clients; the GUI watches and reloads external edits. |
-| **AI assistant** | A built-in panel edits the live canvas through OpenAI, Anthropic, OpenCode and other providers. Every change is previewed first; Edit turns are one undo step, while NewDocument and ReplaceDocument are explicit document-level operations. |
+| **Agent-ready** | A stdio MCP server exposes reading and editing to Claude Desktop, Claude Code and other MCP clients; the GUI watches and reloads external edits. The MCP server and in-app AI share one action registry. |
+| **AI assistant** | A built-in panel edits the live canvas through OpenAI, Anthropic, OpenCode and other providers. Responses stream, can be cancelled or retried, and the provider/model/chat persist between sessions; every change is previewed first. Edit turns are one undo step, while NewDocument and ReplaceDocument are explicit document-level operations. |
 | **Calm chrome** | Floating icon toolbar, branch-coloured curved connectors, adaptive dot grid and a minimal status line. Short transitions can be disabled. |
 | **Small by design** | Native `egui` canvas, no WebView, no Electron, no background services. |
 | **Open source** | MIT OR Apache-2.0, no telemetry, no account. |
@@ -355,14 +355,18 @@ The equivalent project `.mcp.json` entry is:
 | Tool | What it does |
 | --- | --- |
 | `list_maps` | List maps with title, node count, layout and `modified_at`. Corrupt files are reported separately. |
-| `get_map` | Return metadata plus an indented outline whose lines start with node ids. |
+| `get_map` | Return metadata, an indented outline with node ids, and cross-links. |
 | `create_map` | Create a map; never overwrites an existing file. |
 | `add_node` | Add a child below an existing node, optionally at an index. |
 | `add_subtree_from_markdown` | Parse a Markdown outline and insert its bullets as a subtree. |
 | `update_node` | Change text, note, link, color and/or collapsed state. |
 | `move_node` | Reparent a branch, rejecting cycles and root moves. |
 | `delete_node` | Delete a node and its whole subtree; the root is protected. |
+| `add_link` | Add a cross-link between two nodes, with an optional label. |
+| `remove_link` | Remove the cross-link between two nodes. |
+| `set_link_label` | Change or clear the label of an existing cross-link. |
 | `set_layout` | Set `radial`, `logical`, `tree` (bilateral) or `down` (top-down). |
+| `apply_actions` | Apply an ordered batch of the same map actions offered to the AI assistant; the whole batch is atomic. |
 | `export` | Write `svg`, `markdown`, `opml`, `freemind` or native `mappa` output next to the map. |
 
 Read tools return `modified_at`; pass it back as `expected_modified_at` on any
@@ -417,11 +421,19 @@ server-sent events and provider-native tool calling (`apply_map_plan`), with a
 plain JSON-plan fallback in the message content. While a turn runs, the reply
 text grows in the panel; the preview is still built only from the complete,
 validated plan. OpenCode's local server protocol falls back to a normal
-non-streaming request. A turn can add nodes and subtrees, update text, notes,
-links, colors and collapsed state, move or delete branches, and change layout,
-title or theme. `set_node_link` accepts only `http`/`https` URLs or local paths;
-an empty link removes it. When a document-level mode replaces the editor
-history, the previous document's undo history is no longer active.
+non-streaming request. During a turn, **Cancel** stops the stream and
+**Retry** re-sends the last failed or cancelled request without duplicating the
+user message. The selected provider, model, base URL, mode and chat transcript
+are stored in `ai.json` in the user config directory (never API keys), so the
+conversation and settings survive restarts.
+
+A turn can add nodes and subtrees, update text, notes, links, colors and
+collapsed state, add/remove/relabel cross-links between branches, move or
+delete branches, and change layout, title or theme. `set_node_link` accepts only
+`http`/`https` URLs or local paths; an empty link removes it. The AI panel and
+MCP server execute the same shared action protocol from `mappamente-tools`.
+When a document-level mode replaces the editor history, the previous document's
+undo history is no longer active.
 
 ### Providers
 
@@ -501,8 +513,8 @@ to launch the URL or open the local file with the system default app, and
   responses without a usable `Content-Length`; an oversized response becomes an
   error and cannot leave a partial preview.
 - **Undo:** an Edit turn is one undo step. NewDocument and ReplaceDocument start
-  a new document history. Manual positions and cross-links are not exposed by
-  the action protocol yet.
+  a new document history. Manual positions are not exposed by the action
+  protocol.
 
 ## What works today
 
@@ -541,16 +553,25 @@ to launch the URL or open the local file with the system default app, and
   button or by clicking the arrow badge on the canvas; the MCP `update_node`
   tool accepts the same field. The model is shared with nodes, so links survive
   copy/paste, duplicate, undo/redo, recovery and exports of the `.mappa` file.
+- **Cross-links between branches:** the node panel lists connectors touching the
+  selected node and lets you add a target, edit its label and remove it. They
+  render as dashed accent-coloured curves with optional label pills on the
+  canvas and in SVG export, survive deletion of unrelated nodes (links touching
+  a removed subtree are purged), and are editable through MCP (`add_link`,
+  `remove_link`, `set_link_label`) and AI actions (`add_cross_link`,
+  `remove_cross_link`, `set_cross_link_label`).
 - **Documents:** tree model, short stable IDs, notes, links, colors, collapsed
   branches, manual positions, validation, forward-compatible JSON.
 - **Layouts:** bilateral tree, radial, logical and top-down; wrapped labels with Unicode
   widths; deterministic output; no overlaps.
 - **CLI:** `new`, `convert`, `render`, `gui`.
-- **MCP:** stdio server with sandboxed map access, ten tools, optimistic
-  concurrency and tool-level errors.
+- **MCP:** stdio server with sandboxed map access, fourteen tools, optimistic
+  concurrency, tool-level errors and the shared `apply_actions` protocol.
 - **AI:** side panel with OpenAI, Anthropic, OpenCode Console/Go/local, OpenRouter,
   Groq, DeepSeek, Mistral, Gemini, xAI, Ollama, LM Studio and custom endpoints;
-  OS keyring storage; preview-confirmed Edit, NewDocument and ReplaceDocument.
+  OS keyring storage, streaming responses, cancellation/retry, persisted
+  provider/model/chat, native tool calling and preview-confirmed Edit,
+  NewDocument and ReplaceDocument.
 - **Formats:** native `.mappa`/`.json`, Markdown outlines, OPML 2.0, FreeMind
   `.mm`, SVG, PNG, PDF and JPEG with the shared branch palette, plus **Copy as
   image** to the system clipboard. PDF uses
@@ -568,8 +589,8 @@ to launch the URL or open the local file with the system default app, and
 - **Engineering:** CI matrix for Linux/Windows/macOS, `clippy -D warnings`,
   rustdoc clean, dual license.
 
-Not implemented yet: cross-branch `links` connections (the field is reserved)
-and cloud sync. See the [roadmap](#roadmap).
+Not implemented yet: cloud sync and multiple editor windows. See the
+[roadmap](#roadmap).
 
 ## File format
 
@@ -630,13 +651,16 @@ crates/
     store.rs           sandboxed map directory, mutations, export
     server.rs          rmcp tools and server metadata
     main.rs            --dir parsing, stdio transport
+  mappamente-tools/    shared map-action layer (no GUI/network dependencies)
+    action.rs          action model, previews and transactional application
+    registry.rs        action catalogue, prompt examples and JSON schema
   mappamente-ai/       AI provider layer (no GUI)
     provider.rs        provider presets and protocols
     client.rs          OpenAI-compatible, Anthropic and OpenCode local clients, SSE streaming, tool calling
-    action.rs          JSON edit actions and transactional application
+    action.rs          AI-facing wrapper around mappamente-tools
     prompt.rs          system prompt and map context
     credential.rs      OS keyring with environment fallback
-scripts/                shortcut installer and Windows icon embedding
+scripts/                shortcut installer, icon embedding and GUI smoke test
 assets/                 application icon and shortcut icon
 docs/                   demo map, format and CLI docs, screenshots
 ```
@@ -654,7 +678,10 @@ external changes. The AI panel uses `mappamente-ai` to call the selected provide
 validates the returned plan and shows a preview. Edit applies the plan through
 the same `Editor`, so the canvas, undo history and dirty tracking stay
 consistent; NewDocument and ReplaceDocument install a new confirmed document
-and start a fresh editor history.
+and start a fresh editor history. Both the AI panel and the MCP server execute
+the same action definitions and validation from `mappamente-tools`, so the
+native AI tool schema, prompt examples, MCP `apply_actions` schema and all
+individual MCP mutation handlers cannot drift apart.
 
 ## Roadmap
 
@@ -677,6 +704,14 @@ associations, installers, packages and tag-driven Releases are available.
 cargo test --all
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
+```
+
+On Windows, after `cargo build`, a repeatable smoke test launches the real GUI,
+checks CLI OPML/FreeMind round trips, captures screenshots and verifies a clean
+close:
+
+```powershell
+pwsh -NoProfile -File scripts/gui-smoke.ps1
 ```
 
 Demo assets are reproducible:

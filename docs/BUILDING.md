@@ -18,6 +18,22 @@ cargo build --workspace --locked
 cargo build --release --locked -p mappamente --bin mappamente-desktop
 ```
 
+## Windows GUI smoke test
+
+After `cargo build` (or with a release build), run the repeatable desktop smoke
+test from PowerShell:
+
+```powershell
+pwsh -NoProfile -File scripts/gui-smoke.ps1
+```
+
+It converts a generated OPML file through `.mappa`, FreeMind and back with the
+console binary, launches `mappamente-desktop.exe` on an interactive Windows
+desktop, opens the AI panel with `Ctrl+Shift+A`, saves screenshots under
+`target/gui-smoke/`, verifies the window is not blank and closes it with
+`WM_CLOSE`. Pass `-Exe`/`-Cli` to test specific binaries, `-ArtifactsDir` to
+change the screenshot location, or `-KeepOpen` for manual inspection.
+
 ## Linux prerequisites
 
 eframe/egui need X11/Wayland development headers at build time. On Debian and

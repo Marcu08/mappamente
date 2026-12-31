@@ -2,6 +2,47 @@
 
 All notable changes to Mappamente are documented here.
 
+## [0.7.0] - 2026-12-31
+
+### Added
+
+- **Cross-branch links**: the reserved `links` field is now a full feature.
+  Nodes can be connected with an optional label (up to 500 characters, distinct
+  existing endpoints, unique pairs). Links render as dashed accent curves with
+  label pills on the canvas and in SVG export, are edited from the node panel
+  (add, relabel, remove), and survive unrelated node edits while removed
+  subtrees purge their links.
+- **Cross-link MCP and AI support**: new MCP tools `add_link`, `remove_link`
+  and `set_link_label`; `get_map` and mutation responses include a `links`
+  array; the AI assistant can use `add_cross_link`, `remove_cross_link` and
+  `set_cross_link_label` with preview diff entries.
+- **Cancellable AI requests**: a **Cancel** button stops streaming responses at
+  the next read or SSE event and ignores late results, including OpenCode local
+  responses.
+- **AI retry**: failed or cancelled requests show **Retry**, which re-sends the
+  last request and mode without duplicating the user message.
+- **Persisted AI session**: the selected provider, base URL, model, mode and chat
+  transcript are saved to `ai.json` in the user config directory and restored on
+  restart. API keys remain in the OS keyring/environment and are never written to
+  the file.
+- **Shared tool registry (`mappamente-tools`)**: map actions, previews,
+  execution limits, prompt examples and the native AI tool schema now live in
+  one crate used by both the AI panel and the MCP server. MCP adds an atomic
+  `apply_actions` tool with the same schema as `apply_map_plan`.
+- **Repeatable Windows GUI smoke test**: `scripts/gui-smoke.ps1` runs real CLI
+  OPML/FreeMind round trips, launches the desktop app, captures canvas and AI
+  panel screenshots, checks non-blank rendering and verifies a clean close.
+
+### Changed
+
+- MCP mutation handlers (`add_node`, `add_subtree_from_markdown`, `update_node`,
+  `move_node`, `delete_node`, `set_layout`, cross-link tools) now execute through
+  the shared action layer instead of duplicating edit logic.
+- The AI system prompt action examples and provider tool schema are generated
+  from the shared registry; MCP now exposes 14 tools.
+- `json` maps continue to be schema version 1; `links` remains optional and is
+  omitted when empty.
+
 ## [0.6.0] - 2026-12-31
 
 ### Added

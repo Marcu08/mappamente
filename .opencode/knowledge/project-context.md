@@ -27,9 +27,8 @@ Repository: <https://github.com/Marcu08/mappamente>
 - Dialogs: `rfd` 0.18 (xdg-portal on Linux).
 - MCP: `rmcp` 3.11 (`macros`, `server`, `transport-io`), `tokio` 1.54,
   `schemars` 1.2 over stdio.
-- AI: `reqwest` 0.13 blocking with rustls, `keyring` 4.2, `mappamente-ai` crate.
-- Planned AI: `reqwest` (rustls), `keyring`, OpenAI-compatible + Anthropic
-  adapters.
+- AI: `reqwest` 0.13 blocking with rustls, `keyring` 4.2, `mappamente-ai` crate;
+  shared actions/schema in `mappamente-tools` with `schemars` 1.2.
 
 ## Layout of the repository
 
@@ -46,7 +45,7 @@ docs/                          demo map, screenshots, format and CLI docs
 .github/workflows/ci.yml       fmt, clippy -D warnings, tests on 3 OSes
 ```
 
-## Status (2026-12-31) — v0.6.0
+## Status (2026-12-31) — v0.7.0
 
 Milestones 1–7 are complete:
 
@@ -58,21 +57,30 @@ Milestones 1–7 are complete:
   multi-selection, branch clipboard, drag/reparent/reorder, search, undo/redo,
   layout/theme switching, open/save/save-as, drag & drop, unsaved-change guard;
 - UI localization (English/Italian), settings window and per-user preferences;
-- `mappamente-mcp`: stdio MCP server with ten tools, sandboxed `--dir`,
-  optimistic concurrency, advisory file locking, tool-level errors and export
-  to `svg`, `markdown`, `opml`, `freemind` and native `mappa`;
+- `mappamente-mcp`: stdio MCP server with fourteen tools (including
+  `apply_actions` from the shared action registry, cross-link tools and export
+  to `svg`, `markdown`, `opml`, `freemind` and native `mappa`), sandboxed
+  `--dir`, optimistic concurrency, advisory file locking and tool-level errors;
+- `mappamente-tools`: shared map-action model, previews, execution and schema
+  catalogue used by both AI and MCP;
+- cross-branch links rendered in GUI/SVG and editable from node panel, MCP and
+  AI;
 - `mappamente-ai` + `ai_panel.rs`: provider presets (OpenAI, Anthropic,
   OpenCode Console/Go/local, OpenRouter, Groq, DeepSeek, Mistral, Gemini, xAI,
   Ollama, LM Studio, custom), OS-keyring keys with env fallback, streaming SSE
-  responses, provider-native `apply_map_plan` tool calling with JSON-plan
-  fallback, `set_node_link` action and preview-confirmed edits;
+  responses, cancellation/retry, persisted provider/model/chat, provider-native
+  `apply_map_plan` tool calling with JSON-plan fallback, `set_node_link` and
+  cross-link actions, preview-confirmed edits;
+- `scripts/gui-smoke.ps1`: repeatable Windows desktop smoke test with real CLI
+  conversion round trips, screenshots and clean-close check;
 - reliability: autosave, crash-recovery snapshots and untitled drafts, GUI file
   watching with revision-based conflict detection, explicit `base_revision`
   tracking, atomic compare-and-save, advisory locking;
 - packaging and tag-driven GitHub Releases for Windows, Linux and macOS.
 
-Known architecture debt: MCP file tools and AI actions are still separate; the
-shared tool registry from D3 is pending.
+Shared map-action registry from D3 is implemented in `mappamente-tools`; MCP
+filesystem tools (list/get/create/export) remain separate from in-app AI
+actions by design.
 
 ## Commands
 

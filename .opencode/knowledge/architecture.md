@@ -28,7 +28,7 @@
 - `io::load_path`/`save_path` dispatch by extension; imported text formats use
   content-hash revisions.
 - `export::svg` — standalone SVG, same layout/palettes as the GUI, escaped
-  labels, shadows, wrapped text.
+  labels, shadows, wrapped text and dashed cross-link curves with labels.
 - `theme` — four palettes (`dark`, `light`, `paper`, `ocean`) as hex strings,
   hex parsing and contrast helpers.
 - `geom` — `Point`, `Size`, `Rect`, edge anchors.
@@ -71,7 +71,7 @@ palette and readable text contrast.
   `.mappa`/`.json` file names; existing paths are canonicalized and checked
   against the root, so traversal and escaping symlinks are rejected. It exposes
   list/load/create/add/update/move/delete/layout/export operations.
-- `server` — rmcp `#[tool_router]`/`#[tool_handler]` server with ten tools,
+- `server` — rmcp `#[tool_router]`/`#[tool_handler]` server with fourteen tools,
   typed `schemars` inputs and structured JSON results. Domain errors become
   `CallToolResult::error` with `{code, message}`; they never panic or turn into
   protocol errors.
@@ -80,6 +80,16 @@ palette and readable text contrast.
 - Mutations load, compare optional `expected_modified_at`, run a transactional
   `MindMap::edit`, then save atomically. Text/note (10,000 chars), Markdown
   (100,000 chars) and file size (5 MiB) limits are enforced before writing.
+
+### `mappamente-tools` (shared action layer, no GUI/network)
+
+- `action` — `Plan`/`MapAction` JSON protocol: add node/tree/subtree, update,
+  node links, cross-links, move, delete, layout, title, theme; previews,
+  transactional `apply_actions` with assistant budgets, budget-free
+  `apply_action` for MCP, and parsing.
+- `registry` — single `ACTION_SPECS` catalogue driving prompt examples, the
+  native `apply_map_plan` JSON schema and the shared `MapAction` schema
+  (schemars) used by MCP `apply_actions`.
 
 ### `mappamente-ai` (provider layer, no GUI)
 
@@ -92,15 +102,14 @@ palette and readable text contrast.
   `/api/experimental/generate/text`. Validates URLs, enforces HTTPS for remote
   hosts, applies timeouts and limited redirects, parses text/usage and truncates
   provider errors. Offers an `apply_map_plan` tool, parses native tool calls
-  into plans, and streams SSE deltas for OpenAI-compatible and Anthropic
-  providers. No key is logged.
+  into plans, streams SSE deltas and supports cancellable requests. No key is
+  logged.
 - `credential` — OS keyring (`keyring` 4.2) first, per-provider environment
   variable fallback; save/clear operations are explicit.
-- `action` — `Plan`/`MapAction` JSON protocol: add node/tree/subtree, update,
-  set node link, move, delete, layout, title, theme. `apply_actions` resolves
-  temporary ids, enforces 10k/100k limits and returns created/changed ids.
-  Callers run it inside one `Editor::apply` transaction.
-- `prompt` — strict system prompt and map outline (120,000-character cap).
+- `action` — thin wrapper mapping `mappamente-tools` errors to AI errors; the
+  types live in the shared crate.
+- `prompt` — strict system prompt (action examples from the shared registry)
+  and map outline (120,000-character cap).
 
 ## GUI state and interaction
 

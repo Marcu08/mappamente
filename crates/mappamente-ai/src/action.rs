@@ -118,6 +118,14 @@ pub enum MapAction {
         node_id: String,
     },
 
+    /// Sets or clears the external link of a node.
+    SetNodeLink {
+        /// Existing id or a temp id created earlier in this plan.
+        node_id: String,
+        /// `http`/`https` URL or local file path; an empty string clears it.
+        link: String,
+    },
+
     /// Changes the layout algorithm.
     SetLayout {
         /// `radial`, `logical`, `tree`, or `bilateral`.
@@ -294,9 +302,10 @@ fn field_rank(field: &str) -> u8 {
     match field {
         "text" => 0,
         "note" => 1,
-        "color" => 2,
-        "collapsed" => 3,
-        _ => 4,
+        "link" => 2,
+        "color" => 3,
+        "collapsed" => 4,
+        _ => 5,
     }
 }
 
@@ -341,6 +350,7 @@ impl PlanPreview {
 struct NodeSnapshot {
     text: String,
     note: String,
+    link: Option<String>,
     color: Option<String>,
     collapsed: bool,
     parent: String,
@@ -356,6 +366,7 @@ fn snapshot_nodes(map: &MindMap) -> HashMap<String, NodeSnapshot> {
             NodeSnapshot {
                 text: node.text.clone(),
                 note: node.note.clone(),
+                link: node.link.clone(),
                 color: node.color.clone(),
                 collapsed: node.collapsed,
                 parent: parent.to_owned(),
@@ -401,6 +412,14 @@ fn diff_maps(map: &MindMap, draft: &MindMap) -> Vec<PreviewChange> {
                         field: "note".to_owned(),
                         before: previous.note.clone(),
                         after: current.note.clone(),
+                    });
+                }
+                if previous.link != current.link {
+                    changes.push(PreviewChange::Updated {
+                        id: id.clone(),
+                        field: "link".to_owned(),
+                        before: previous.link.clone().unwrap_or_default(),
+                        after: current.link.clone().unwrap_or_default(),
                     });
                 }
                 if previous.color != current.color {
@@ -740,6 +759,13 @@ fn apply_one(
             }
             let removed = map.remove(&id)?;
             summary.node_ids.push(removed.id.clone());
+        }
+        MapAction::SetNodeLink { node_id, link } => {
+            let id = resolve(temps, node_id);
+            let link = link.trim();
+            let link = if link.is_empty() { None } else { Some(link) };
+            map.set_link(&id, link)?;
+            summary.node_ids.push(id);
         }
         MapAction::SetLayout { layout } => {
             map.set_layout(parse_layout(layout)?);
@@ -1507,6 +1533,53 @@ mod tests {
                 .is_err()
         );
         assert_eq!(map, before);
+    }
+
+    #[test]
+    fn set_node_link_updates_previews_and_validates_the_target() {
+        let mut map = MindMap::new("Links", "Root");
+        let root = root_id(&map);
+        let plan = parse_plan(&format!(
+            r#"{{"reply":"linked","actions":[
+                {{"op":"set_node_link","node_id":"{root}","link":"https://example.com/docs"}},
+                {{"op":"add_node","parent_id":"{root}","text":"Child","temp_id":"c1"}},
+                {{"op":"set_node_link","node_id":"c1","link":"notes.txt"}}
+            ]}}"#
+        ))
+        .unwrap();
+        let preview = build_preview(&map, &plan).unwrap();
+        assert!(preview.changes.iter().any(|change| matches!(
+            change,
+            PreviewChange::Updated { field, before, after, .. }
+                if field == "link" && before.is_empty() && after == "https://example.com/docs"
+        )));
+        apply_actions(&mut map, &plan.actions).unwrap();
+        assert_eq!(
+            map.find(&root).unwrap().link.as_deref(),
+            Some("https://example.com/docs")
+        );
+        assert_eq!(
+            map.find(&root).unwrap().children[0].link.as_deref(),
+            Some("notes.txt")
+        );
+
+        let clear = parse_plan(&format!(
+            r#"{{"reply":"cleared","actions":[{{"op":"set_node_link","node_id":"{root}","link":""}}]}}"#
+        ))
+        .unwrap();
+        apply_actions(&mut map, &clear.actions).unwrap();
+        assert_eq!(map.find(&root).unwrap().link, None);
+
+        let invalid = parse_plan(&format!(
+            r#"{{"reply":"bad","actions":[{{"op":"set_node_link","node_id":"{root}","link":"javascript:alert(1)"}}]}}"#
+        ))
+        .unwrap();
+        assert!(build_preview(&map, &invalid).is_err());
+        assert!(
+            map.edit(|draft| apply_actions(draft, &invalid.actions))
+                .is_err()
+        );
+        assert_eq!(map.find(&root).unwrap().link, None);
     }
 
     #[test]

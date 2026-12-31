@@ -97,6 +97,10 @@ impl RequestOrigin {
 }
 
 enum WorkerEvent {
+    Delta {
+        generation: u64,
+        text: String,
+    },
     Finished {
         generation: u64,
         result: mappamente_ai::Result<ChatResponse>,
@@ -156,6 +160,57 @@ impl ChatEntry {
 }
 
 /// State of the AI side panel.
+/// Extracts a readable answer from a partially streamed JSON plan, so the
+/// user sees the reply text grow instead of raw JSON syntax.
+fn streaming_preview(raw: &str) -> String {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('{') {
+        return raw.trim().to_owned();
+    }
+    let Some(key) = trimmed.find("\"reply\"") else {
+        return String::new();
+    };
+    let after_key = &trimmed[key + "\"reply\"".len()..];
+    let Some(colon) = after_key.find(':') else {
+        return String::new();
+    };
+    let mut chars = after_key[colon + 1..].chars().peekable();
+    while chars.next_if(|ch| ch.is_whitespace()).is_some() {}
+    if chars.peek() != Some(&'"') {
+        return String::new();
+    }
+    chars.next();
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('u') => {
+                    let mut code = String::new();
+                    for _ in 0..4 {
+                        if let Some(digit) = chars.next() {
+                            code.push(digit);
+                        }
+                    }
+                    if let Some(ch) = u32::from_str_radix(&code, 16).ok().and_then(char::from_u32) {
+                        out.push(ch);
+                    }
+                }
+                Some(other) => out.push(other),
+                None => break,
+            },
+            ch => out.push(ch),
+        }
+    }
+    out.trim_end().to_owned()
+}
+
 pub(crate) struct AiPanel {
     provider_index: usize,
     base_url: String,
@@ -168,6 +223,8 @@ pub(crate) struct AiPanel {
     /// exactly as much vertical space as the form currently needs.
     settings_open: bool,
     messages: Vec<ChatEntry>,
+    /// Raw text received from the in-flight streaming response.
+    streaming_text: String,
     input: String,
     busy: bool,
     error: Option<String>,
@@ -210,6 +267,7 @@ impl AiPanel {
             initialized: false,
             settings_open: false,
             messages: vec![ChatEntry::status(Text::AiWelcome.get(Lang::En))],
+            streaming_text: String::new(),
             input: String::new(),
             busy: false,
             error: None,
@@ -376,6 +434,7 @@ impl AiPanel {
         self.request_generation = self.request_generation.wrapping_add(1);
         self.receiver = None;
         self.busy = false;
+        self.streaming_text.clear();
         self.request_origin = None;
         self.request_base = None;
         self.request_mode = self.mode;
@@ -734,6 +793,13 @@ impl AiPanel {
             bubble(ui, entry, tokens, lang);
             ui.add_space(style::SPACE_2);
         }
+        if !self.streaming_text.is_empty() {
+            let preview = streaming_preview(&self.streaming_text);
+            if !preview.is_empty() {
+                bubble(ui, &ChatEntry::assistant(preview), tokens, lang);
+                ui.add_space(style::SPACE_2);
+            }
+        }
 
         let action = self.preview_block(ui, tokens);
 
@@ -1051,6 +1117,7 @@ impl AiPanel {
         };
 
         self.messages.push(ChatEntry::user(user_text));
+        self.streaming_text.clear();
         self.input.clear();
         self.busy = true;
         self.error = None;
@@ -1065,11 +1132,26 @@ impl AiPanel {
 
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
+        let repaint = ctx.clone();
         thread::spawn(move || {
-            let result = ProviderClient::new().and_then(|client| client.send(&request));
+            let delta_sender = sender.clone();
+            let result = ProviderClient::new().and_then(|client| {
+                client.send_streaming(&request, &mut |delta| {
+                    let _ = delta_sender.send(WorkerEvent::Delta {
+                        generation,
+                        text: delta.to_owned(),
+                    });
+                    repaint.request_repaint();
+                })
+            });
             let _ = sender.send(WorkerEvent::Finished { generation, result });
         });
         ctx.request_repaint();
+    }
+
+    #[cfg(test)]
+    fn streaming_text(&self) -> &str {
+        &self.streaming_text
     }
 
     fn history(&self) -> Vec<ChatMessage> {
@@ -1125,36 +1207,47 @@ impl AiPanel {
             return;
         }
 
-        let state = {
-            let Some(receiver) = &self.receiver else {
-                return;
+        let (generation, result) = loop {
+            let state = {
+                let Some(receiver) = &self.receiver else {
+                    return;
+                };
+                match receiver.try_recv() {
+                    Ok(event) => PollState::Ready(event),
+                    Err(TryRecvError::Empty) => return,
+                    Err(TryRecvError::Disconnected) => PollState::Disconnected,
+                }
             };
-            match receiver.try_recv() {
-                Ok(event) => PollState::Ready(event),
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => PollState::Disconnected,
+            let event = match state {
+                PollState::Ready(event) => event,
+                PollState::Disconnected => {
+                    self.receiver = None;
+                    self.busy = false;
+                    self.streaming_text.clear();
+                    self.request_origin = None;
+                    self.request_base = None;
+                    self.set_error(AiError::Network(
+                        Text::AiWorkerStopped.get(self.lang).to_owned(),
+                    ));
+                    return;
+                }
+            };
+            match event {
+                WorkerEvent::Delta { generation, text } => {
+                    if generation == self.request_generation {
+                        self.streaming_text.push_str(&text);
+                        ctx.request_repaint();
+                    }
+                }
+                WorkerEvent::Finished { generation, result } => break (generation, result),
             }
         };
-        let event = match state {
-            PollState::Ready(event) => event,
-            PollState::Disconnected => {
-                self.receiver = None;
-                self.busy = false;
-                self.request_origin = None;
-                self.request_base = None;
-                self.set_error(AiError::Network(
-                    Text::AiWorkerStopped.get(self.lang).to_owned(),
-                ));
-                return;
-            }
-        };
-
-        let WorkerEvent::Finished { generation, result } = event;
         if generation != self.request_generation {
             // A replaced channel normally makes this impossible, but the
             // generation check keeps the invariant explicit and deterministic.
             self.receiver = None;
             self.busy = false;
+            self.streaming_text.clear();
             self.request_origin = None;
             self.request_base = None;
             return;
@@ -1162,6 +1255,7 @@ impl AiPanel {
 
         self.receiver = None;
         self.busy = false;
+        self.streaming_text.clear();
         self.request_origin = None;
         let base = self.request_base.take().unwrap_or_else(|| map.clone());
         let mode = self.request_mode;
@@ -1540,6 +1634,7 @@ mod tests {
                 ChatEntry::user("second"),
                 ChatEntry::assistant("reply"),
             ],
+            streaming_text: String::new(),
             input: String::new(),
             busy: false,
             error: None,
@@ -1756,6 +1851,7 @@ mod tests {
             initialized: true,
             settings_open: false,
             messages: Vec::new(),
+            streaming_text: String::new(),
             input: "Crea un nodo".to_owned(),
             busy: false,
             error: None,
@@ -1812,6 +1908,87 @@ mod tests {
 
         // A repeated confirm finds nothing left to apply.
         assert!(panel.take_pending().is_none());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn streaming_preview_extracts_partial_reply_text() {
+        assert_eq!(streaming_preview("plain text"), "plain text");
+        assert_eq!(streaming_preview(r#"{"reply":"Hel"#), "Hel");
+        assert_eq!(streaming_preview(r#"{"actions":[]}"#), "");
+        assert_eq!(
+            streaming_preview(r#"{"reply":"a \"quote\"\nnext"#),
+            "a \"quote\"\nnext"
+        );
+        assert_eq!(
+            streaming_preview(r#"{"reply":"done","actions":[]}"#),
+            "done"
+        );
+    }
+
+    #[test]
+    fn streaming_events_update_the_panel_before_the_plan_finishes() {
+        use std::io::Write;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut length = 0usize;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut request = vec![0u8; length];
+            reader.read_exact(&mut request).unwrap();
+            let request: Value = serde_json::from_slice(&request).unwrap();
+            assert_eq!(request["stream"], true);
+
+            let first =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"reply\\\":\\\"Ci\"}}]}\n\n";
+            let second = "data: {\"choices\":[{\"delta\":{\"content\":\"ao\\\",\\\"actions\\\":[{\\\"op\\\":\\\"set_title\\\",\\\"title\\\":\\\"Nuovo\\\"}]}\"}}]}\n\ndata: [DONE]\n\n";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first}",
+                first.len() + second.len()
+            )
+            .unwrap();
+            stream.flush().unwrap();
+            thread::sleep(Duration::from_millis(300));
+            stream.write_all(second.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+        let mut panel = panel_with_mock(&format!("http://{address}"));
+        let map = MindMap::new("Test", "Root");
+        let context = egui::Context::default();
+        panel.send(&context, &map);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while panel.streaming_text().is_empty() {
+            panel.poll(&context, &map);
+            assert!(Instant::now() < deadline, "no streamed delta arrived");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(streaming_preview(panel.streaming_text()), "Ci");
+        assert!(panel.is_busy());
+        assert!(panel.pending().is_none());
+
+        wait_until_idle(&mut panel, &context, &map);
+        assert!(panel.streaming_text().is_empty());
+        let (preview, mode) = panel.take_pending().unwrap();
+        assert_eq!(mode, AiMode::Edit);
+        assert_eq!(preview.reply, "Ciao");
         server.join().unwrap();
     }
 }

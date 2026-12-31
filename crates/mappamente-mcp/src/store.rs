@@ -12,6 +12,7 @@ use std::path::{Component, Path, PathBuf};
 
 use mappamente_core::io::{self, json, lock::FileLock, markdown};
 use mappamente_core::{Error as CoreError, LayoutKind, MindMap};
+use mappamente_tools::{MapAction, apply_action};
 
 // Domain limits live in the core so the MCP server and the AI protocol cannot
 // drift apart. Re-exported to preserve the public MCP API.
@@ -323,9 +324,22 @@ impl MapStore {
         expected_modified_at: Option<u64>,
     ) -> Result<Mutation, StoreError> {
         check_limit("text", text, MAX_TEXT_CHARS)?;
+        let parent = parent_id.to_owned();
+        let text = text.to_owned();
         self.mutate(name, expected_modified_at, |map| {
-            let id = map.add_child_at(parent_id, index.unwrap_or(usize::MAX), text)?;
-            Ok(vec![id])
+            let summary = apply_action(
+                map,
+                &MapAction::AddNode {
+                    parent_id: parent,
+                    text,
+                    index,
+                    temp_id: None,
+                    note: None,
+                    color: None,
+                    collapsed: None,
+                },
+            )?;
+            Ok(summary.node_ids)
         })
     }
 
@@ -339,9 +353,18 @@ impl MapStore {
         expected_modified_at: Option<u64>,
     ) -> Result<Mutation, StoreError> {
         check_limit("markdown", outline, MAX_MARKDOWN_CHARS)?;
-        let idx = index.unwrap_or(usize::MAX);
+        let parent = parent_id.to_owned();
+        let outline = outline.to_owned();
         self.mutate(name, expected_modified_at, |map| {
-            markdown::insert_markdown_children(map, parent_id, idx, outline)
+            let summary = apply_action(
+                map,
+                &MapAction::AddSubtreeFromMarkdown {
+                    parent_id: parent,
+                    markdown: outline,
+                    index,
+                },
+            )?;
+            Ok(summary.node_ids)
         })
     }
 
@@ -363,29 +386,42 @@ impl MapStore {
             check_limit("note", note, MAX_TEXT_CHARS)?;
         }
         let target = node_id.to_owned();
+        let text = changes.text.map(str::to_owned);
+        let note = changes.note.map(str::to_owned);
+        let color = changes.color.map(str::to_owned);
+        let collapsed = changes.collapsed;
+        let link = changes.link.map(str::to_owned);
+        let has_fields = text.is_some() || note.is_some() || color.is_some() || collapsed.is_some();
         self.mutate(name, expected_modified_at, |map| {
-            if let Some(text) = changes.text {
-                map.set_text(&target, text)?;
+            let mut ids = Vec::new();
+            if has_fields {
+                let summary = apply_action(
+                    map,
+                    &MapAction::UpdateNode {
+                        node_id: target.clone(),
+                        text,
+                        note,
+                        color,
+                        collapsed,
+                    },
+                )?;
+                ids.extend(summary.node_ids);
             }
-            if let Some(note) = changes.note {
-                map.set_note(&target, note)?;
+            if let Some(link) = link {
+                let summary = apply_action(
+                    map,
+                    &MapAction::SetNodeLink {
+                        node_id: target,
+                        link,
+                    },
+                )?;
+                for id in summary.node_ids {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
             }
-            if let Some(link) = changes.link {
-                let link = if link.trim().is_empty() {
-                    None
-                } else {
-                    Some(link)
-                };
-                map.set_link(&target, link)?;
-            }
-            if let Some(color) = changes.color {
-                let color = if color.is_empty() { None } else { Some(color) };
-                map.set_color(&target, color)?;
-            }
-            if let Some(collapsed) = changes.collapsed {
-                map.set_collapsed(&target, collapsed)?;
-            }
-            Ok(vec![target.clone()])
+            Ok(ids)
         })
     }
 
@@ -400,10 +436,16 @@ impl MapStore {
     ) -> Result<Mutation, StoreError> {
         let target = node_id.to_owned();
         let parent = new_parent_id.to_owned();
-        let idx = index.unwrap_or(usize::MAX);
         self.mutate(name, expected_modified_at, |map| {
-            map.move_node(&target, &parent, idx)?;
-            Ok(vec![target.clone()])
+            let summary = apply_action(
+                map,
+                &MapAction::MoveNode {
+                    node_id: target,
+                    new_parent_id: parent,
+                    index,
+                },
+            )?;
+            Ok(summary.node_ids)
         })
     }
 
@@ -416,8 +458,8 @@ impl MapStore {
     ) -> Result<Mutation, StoreError> {
         let target = node_id.to_owned();
         self.mutate(name, expected_modified_at, |map| {
-            let removed = map.remove(&target)?;
-            Ok(vec![removed.id.clone()])
+            let summary = apply_action(map, &MapAction::DeleteNode { node_id: target })?;
+            Ok(summary.node_ids)
         })
     }
 
@@ -434,8 +476,15 @@ impl MapStore {
         let to = to_id.to_owned();
         let label = label.map(str::to_owned);
         self.mutate(name, expected_modified_at, |map| {
-            map.add_cross_link(&from, &to, label.as_deref())?;
-            Ok(vec![from.clone(), to.clone()])
+            let summary = apply_action(
+                map,
+                &MapAction::AddCrossLink {
+                    from_id: from,
+                    to_id: to,
+                    label,
+                },
+            )?;
+            Ok(summary.node_ids)
         })
     }
 
@@ -450,8 +499,14 @@ impl MapStore {
         let from = from_id.to_owned();
         let to = to_id.to_owned();
         self.mutate(name, expected_modified_at, |map| {
-            map.remove_cross_link(&from, &to)?;
-            Ok(vec![from.clone(), to.clone()])
+            let summary = apply_action(
+                map,
+                &MapAction::RemoveCrossLink {
+                    from_id: from,
+                    to_id: to,
+                },
+            )?;
+            Ok(summary.node_ids)
         })
     }
 
@@ -468,8 +523,15 @@ impl MapStore {
         let to = to_id.to_owned();
         let label = label.map(str::to_owned);
         self.mutate(name, expected_modified_at, |map| {
-            map.set_cross_link_label(&from, &to, label.as_deref())?;
-            Ok(vec![from.clone(), to.clone()])
+            let summary = apply_action(
+                map,
+                &MapAction::SetCrossLinkLabel {
+                    from_id: from,
+                    to_id: to,
+                    label,
+                },
+            )?;
+            Ok(summary.node_ids)
         })
     }
 
@@ -481,8 +543,26 @@ impl MapStore {
         expected_modified_at: Option<u64>,
     ) -> Result<Mutation, StoreError> {
         self.mutate(name, expected_modified_at, |map| {
-            map.set_layout(layout);
+            apply_action(
+                map,
+                &MapAction::SetLayout {
+                    layout: layout.as_str().to_owned(),
+                },
+            )?;
             Ok(Vec::new())
+        })
+    }
+
+    /// Applies an ordered batch of shared map actions atomically.
+    pub fn apply_actions(
+        &self,
+        name: &str,
+        actions: &[MapAction],
+        expected_modified_at: Option<u64>,
+    ) -> Result<Mutation, StoreError> {
+        self.mutate(name, expected_modified_at, |map| {
+            let summary = mappamente_tools::apply_actions(map, actions)?;
+            Ok(summary.node_ids)
         })
     }
 

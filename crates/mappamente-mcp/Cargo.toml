@@ -21,6 +21,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 mappamente-core = { path = "../mappamente-core" }
+mappamente-tools = { path = "../mappamente-tools" }
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true

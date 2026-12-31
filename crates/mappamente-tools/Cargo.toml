@@ -1,0 +1,17 @@
+[package]
+name = "mappamente-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared map-action tool layer for Mappamente AI and MCP"
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+mappamente-core = { path = "../mappamente-core" }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

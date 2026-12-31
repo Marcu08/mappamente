@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/mappamente-core",
+    "crates/mappamente-tools",
     "crates/mappamente",
     "crates/mappamente-mcp",
     "crates/mappamente-ai",

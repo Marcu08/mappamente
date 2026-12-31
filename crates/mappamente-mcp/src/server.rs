@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use mappamente_core::{LayoutKind, MindMap};
+use mappamente_tools::MapAction;
 use rmcp::{
     ErrorData as McpError, ServerHandler,
     handler::server::{tool::ToolRouter, wrapper::Parameters},
@@ -273,6 +274,20 @@ impl MappamenteServer {
     }
 
     #[tool(
+        description = "Apply an ordered batch of map actions atomically using the same shared action protocol as the in-app AI assistant: add_node, add_tree, add_subtree_from_markdown, update_node, set_node_link, add_cross_link, remove_cross_link, set_cross_link_label, move_node, delete_node, set_layout, set_title and set_theme. The whole batch rolls back if any action fails. Pass expected_modified_at to reject concurrent edits."
+    )]
+    fn apply_actions(
+        &self,
+        Parameters(params): Parameters<ApplyActionsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.respond(
+            self.store
+                .apply_actions(&params.map, &params.actions, params.expected_modified_at),
+            |mutation| mutation_json(&mutation),
+        )
+    }
+
+    #[tool(
         description = "Export a map inside the server directory as svg, markdown, opml, freemind or mappa (native JSON). `output` is a simple file name and may omit the extension. Existing files require overwrite=true. A native export never overwrites its source map."
     )]
     fn export(
@@ -472,6 +487,17 @@ struct SetLayoutParams {
     map: String,
     /// Layout name: radial, logical, tree or down.
     layout: String,
+    /// Value of modified_at from the latest read, for optimistic concurrency.
+    #[serde(default)]
+    expected_modified_at: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ApplyActionsParams {
+    /// Map file name.
+    map: String,
+    /// Ordered map actions; the batch is atomic.
+    actions: Vec<MapAction>,
     /// Value of modified_at from the latest read, for optimistic concurrency.
     #[serde(default)]
     expected_modified_at: Option<u64>,

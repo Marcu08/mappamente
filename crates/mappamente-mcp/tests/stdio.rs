@@ -165,7 +165,7 @@ fn stdio_server_lists_tools_and_runs_the_full_lifecycle() {
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
-    assert_eq!(names.len(), 13, "unexpected tools: {names:?}");
+    assert_eq!(names.len(), 14, "unexpected tools: {names:?}");
     for expected in [
         "list_maps",
         "get_map",
@@ -179,6 +179,7 @@ fn stdio_server_lists_tools_and_runs_the_full_lifecycle() {
         "remove_link",
         "set_link_label",
         "set_layout",
+        "apply_actions",
         "export",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
@@ -339,16 +340,47 @@ fn stdio_server_lists_tools_and_runs_the_full_lifecycle() {
     );
     assert!(!is_error, "add_link again failed: {linked_again}");
 
+    let (is_error, batch) = server.call_tool(
+        "apply_actions",
+        json!({
+            "map": "new-map",
+            "actions": [
+                {"op": "add_node", "parent_id": root_id, "text": "Batch child"},
+                {"op": "set_title", "title": "MCP batch"}
+            ],
+            "expected_modified_at": linked_again["modified_at"],
+        }),
+    );
+    assert!(!is_error, "apply_actions failed: {batch}");
+    assert_eq!(batch["map"]["title"], "MCP batch");
+    assert_eq!(batch["node_count"], 6);
+    assert_eq!(batch["node_ids"].as_array().unwrap().len(), 1);
+
+    let (is_error, _) = server.call_tool(
+        "apply_actions",
+        json!({
+            "map": "new-map",
+            "actions": [
+                {"op": "add_node", "parent_id": root_id, "text": "Temporary"},
+                {"op": "delete_node", "node_id": "n_missing"}
+            ],
+            "expected_modified_at": batch["modified_at"],
+        }),
+    );
+    assert!(is_error, "invalid action batch must fail");
+    let (_, after_failed_batch) = server.call_tool("get_map", json!({ "map": "new-map" }));
+    assert_eq!(after_failed_batch["node_count"], 6);
+
     let (is_error, deleted) = server.call_tool(
         "delete_node",
         json!({
             "map": "new-map",
             "node_id": subtree["node_ids"][0],
-            "expected_modified_at": linked_again["modified_at"],
+            "expected_modified_at": batch["modified_at"],
         }),
     );
     assert!(!is_error, "delete_node failed: {deleted}");
-    assert_eq!(deleted["node_count"], 3);
+    assert_eq!(deleted["node_count"], 4);
     assert!(deleted["links"].as_array().unwrap().is_empty());
 
     let (is_error, escaped) = server.call_tool("get_map", json!({ "map": "../seed.mappa" }));

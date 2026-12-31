@@ -111,62 +111,8 @@ pub struct ModelInfo {
     pub name: Option<String>,
 }
 
-/// Name of the native tool offered to providers that support tool calling.
-pub const MAP_TOOL_NAME: &str = "apply_map_plan";
-
-/// JSON schema for the single map-planning tool.
-#[must_use]
-pub fn map_tool_schema() -> Value {
-    serde_json::json!({
-        "type": "object",
-        "properties": {
-            "reply": {
-                "type": "string",
-                "description": "Short answer for the user."
-            },
-            "actions": {
-                "type": "array",
-                "description": "Ordered map actions; empty when no change is needed.",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "op": {
-                            "type": "string",
-                            "enum": [
-                                "add_node", "add_tree", "add_subtree_from_markdown",
-                                "update_node", "set_node_link", "add_cross_link",
-                                "remove_cross_link", "set_cross_link_label", "move_node",
-                                "delete_node", "set_layout", "set_title", "set_theme"
-                            ]
-                        },
-                        "parent_id": { "type": "string" },
-                        "node_id": { "type": "string" },
-                        "from_id": { "type": "string" },
-                        "to_id": { "type": "string" },
-                        "new_parent_id": { "type": "string" },
-                        "text": { "type": "string" },
-                        "note": { "type": "string" },
-                        "link": { "type": "string" },
-                        "label": { "type": "string" },
-                        "color": { "type": "string" },
-                        "collapsed": { "type": "boolean" },
-                        "index": { "type": "integer", "minimum": 0 },
-                        "temp_id": { "type": "string" },
-                        "node": { "type": "object" },
-                        "markdown": { "type": "string" },
-                        "layout": { "type": "string" },
-                        "title": { "type": "string" },
-                        "theme": { "type": "string" }
-                    },
-                    "required": ["op"]
-                }
-            }
-        },
-        "required": ["actions"]
-    })
-}
-
-const MAP_TOOL_DESCRIPTION: &str = "Apply the requested changes to the live mind map. Return a short reply and the ordered list of map actions. Use an empty actions list for questions or when no change is needed. Prefer add_tree for a new multi-node branch; add_node with temp_id lets later actions refer to the new node. update_node changes at least one field. set_node_link attaches an external URL/local path; add_cross_link/remove_cross_link/set_cross_link_label manage connectors between two branches (labels up to 500 characters). Colors use #RRGGBB or #RRGGBBAA. Layouts are radial, logical, tree or down. delete_node is destructive and limited to explicitly requested removals.";
+use mappamente_tools::MAP_TOOL_DESCRIPTION;
+pub use mappamente_tools::{MAP_TOOL_NAME, map_tool_schema};
 
 fn openai_tools() -> Value {
     serde_json::json!([{

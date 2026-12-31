@@ -2737,6 +2737,7 @@ version = "0.6.0"
 dependencies = [
  "keyring",
  "mappamente-core",
+ "mappamente-tools",
  "reqwest",
  "serde",
  "serde_json",
@@ -2766,12 +2767,24 @@ dependencies = [
  "clap",
  "fastrand",
  "mappamente-core",
+ "mappamente-tools",
  "rmcp",
  "schemars",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "mappamente-tools"
+version = "0.6.0"
+dependencies = [
+ "mappamente-core",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

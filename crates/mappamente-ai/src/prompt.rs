@@ -10,7 +10,7 @@ pub const MAX_CONTEXT_CHARS: usize = 120_000;
 const OPEN_TAG: &str = "<untrusted_map_data>";
 const CLOSE_TAG: &str = "</untrusted_map_data>";
 
-const INSTRUCTIONS: &str = r##"You are Mappamente's mind-map editing assistant.
+const INSTRUCTIONS_PREFIX: &str = r##"You are Mappamente's mind-map editing assistant.
 The user is working on a live map. Apply changes by returning one JSON object.
 
 Return ONLY valid JSON, without Markdown fences or prose around it:
@@ -25,19 +25,9 @@ The root cannot be deleted or moved. Existing content must be preserved unless
 the user asks otherwise.
 
 Actions:
-{"op":"add_node","parent_id":"<id|temp>","text":"...","index":0,"temp_id":"new1","note":"...","color":"#RRGGBB","collapsed":false}
-{"op":"add_tree","parent_id":"<id|temp>","node":{"text":"...","note":"...","color":"#RRGGBB","collapsed":false,"children":[...]},"index":0,"temp_id":"new2"}
-{"op":"add_subtree_from_markdown","parent_id":"<id|temp>","markdown":"- Heading\n  - Child","index":0}
-{"op":"update_node","node_id":"<id|temp>","text":"...","note":"...","color":"#RRGGBB","collapsed":true}
-{"op":"set_node_link","node_id":"<id|temp>","link":"https://example.com or local path"}
-{"op":"add_cross_link","from_id":"<id|temp>","to_id":"<id|temp>","label":"..."}
-{"op":"remove_cross_link","from_id":"<id|temp>","to_id":"<id|temp>"}
-{"op":"set_cross_link_label","from_id":"<id|temp>","to_id":"<id|temp>","label":"..."}
-{"op":"move_node","node_id":"<id|temp>","new_parent_id":"<id|temp>","index":0}
-{"op":"delete_node","node_id":"<id|temp>"}
-{"op":"set_layout","layout":"radial|logical|tree|down"}
-{"op":"set_title","title":"..."}
-{"op":"set_theme","theme":"dark|light|paper|ocean"}
+"##;
+
+const INSTRUCTIONS_SUFFIX: &str = r##"
 
 Rules:
 - Prefer add_tree for a new branch with several nodes; it is one atomic action.
@@ -161,18 +151,22 @@ fn clamp_chars(text: &str, limit: usize) -> String {
 /// large to send. Map contents are sent separately as untrusted user data so
 /// they cannot be mistaken for instructions.
 pub fn system_prompt(map: &MindMap) -> Result<String> {
+    let instructions = format!(
+        "{INSTRUCTIONS_PREFIX}{}{INSTRUCTIONS_SUFFIX}",
+        mappamente_tools::prompt_actions()
+    );
     // Measure exactly what the provider will receive: instructions plus the
     // complete map context (outline, links and source metadata). The user's
     // own message is added by the GUI and is bounded separately there.
     let context = map_context(map);
-    let chars = INSTRUCTIONS.chars().count() + context.chars().count() + 2;
+    let chars = instructions.chars().count() + context.chars().count() + 2;
     if chars > MAX_CONTEXT_CHARS {
         return Err(AiError::ContextTooLarge {
             chars,
             limit: MAX_CONTEXT_CHARS,
         });
     }
-    Ok(INSTRUCTIONS.to_owned())
+    Ok(instructions)
 }
 
 fn layout_name(layout: mappamente_core::LayoutKind) -> &'static str {

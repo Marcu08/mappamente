@@ -87,6 +87,20 @@ impl FileWatcher {
         }
     }
 
+    /// A poll-only watcher for deterministic unit tests: it creates no native
+    /// backend threads or OS handles. The GUI falls back to revision polling
+    /// automatically when a native watcher is unavailable.
+    #[cfg(test)]
+    pub fn disabled() -> Self {
+        let (sender, receiver) = channel();
+        Self {
+            watcher: None,
+            receiver,
+            sender,
+            watching: None,
+        }
+    }
+
     /// Watches `path`, replacing any previous watch.
     pub fn watch(&mut self, path: &Path) {
         let Some(watcher) = self.watcher.as_mut() else {

@@ -467,6 +467,12 @@ impl MappamenteApp {
         let branching = collect_branching(&map);
         let editor = Editor::new(map);
         let ai = AiPanel::new_with_config(config.as_ref());
+        // GUI unit tests exercise revision polling deterministically and avoid
+        // creating dozens of native watcher threads in parallel; the watcher
+        // backend itself is covered by `file_watch::tests`.
+        #[cfg(test)]
+        let mut file_watcher = FileWatcher::disabled();
+        #[cfg(not(test))]
         let mut file_watcher = FileWatcher::new();
         if let Some(path) = &path {
             file_watcher.watch(path);
@@ -7906,7 +7912,8 @@ mod tests {
         app.ai
             .set_pending_for_mode(preview.clone(), AiMode::ReplaceDocument);
 
-        let external = MindMap::new("External", "External root");
+        let mut external = MindMap::new("External", "External root");
+        external.modified_at = app.base_revision.unwrap_or(0).saturating_add(1);
         io::json::save(&path, &external).unwrap();
         let before = app.editor.map().clone();
 
@@ -9520,6 +9527,7 @@ mod tests {
         changed
             .edit(|map| map.set_text(&map.root.id.clone(), "External").map(|_| ()))
             .unwrap();
+        changed.modified_at = base.unwrap_or(original.modified_at).saturating_add(1);
         mappamente_core::io::json::save(&path, &changed).unwrap();
         app.last_revision_poll_ms = now_ms().saturating_sub(REVISION_POLL_INTERVAL_MS + 1_000);
 
@@ -10156,10 +10164,14 @@ mod tests {
         changed
             .edit(|map| map.set_text(&map.root.id.clone(), "External").map(|_| ()))
             .unwrap();
+        changed.modified_at = app
+            .base_revision
+            .unwrap_or(original.modified_at)
+            .saturating_add(1);
         io::json::save(&path, &changed).unwrap();
 
-        // Give the native watcher time to report the rename, then force a
-        // revision poll so the assertion is not timing-dependent on FSEvents.
+        // Force a revision poll so the assertion is not timing-dependent on
+        // filesystem notification delivery.
         std::thread::sleep(std::time::Duration::from_millis(500));
         app.last_revision_poll_ms = now_ms().saturating_sub(REVISION_POLL_INTERVAL_MS + 1_000);
         app.check_external_changes();
